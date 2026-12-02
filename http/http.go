@@ -11,6 +11,7 @@
 package http
 
 import (
+	"bytes"
 	"fmt"
 	"html/template"
 	"log"
@@ -30,7 +31,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/jonoton/go-dir"
 	"github.com/jonoton/go-memory"
+	pubsubmutex "github.com/jonoton/go-pubsubmutex"
 	"github.com/jonoton/go-runtime"
+	"github.com/jonoton/go-videosource"
 	"github.com/jonoton/scout/manage"
 	logrus "github.com/sirupsen/logrus"
 	"github.com/valyala/bytebufferpool"
@@ -56,6 +59,34 @@ type Http struct {
 	twoFactorTimeoutSec int
 	secTick             *time.Ticker
 	done                chan bool
+	getMonitorNamesFn   func(timeoutMs int) []string
+	subscribeLiveFn     func(monitorName string, width int, jpegQuality int) *pubsubmutex.Subscriber[*videosource.ProcessedImage]
+}
+
+func newFiberApp() *fiber.App {
+	return fiber.New(fiber.Config{
+		Immutable: true,
+	})
+}
+
+func (h *Http) getMonitorNames(timeoutMs int) []string {
+	if h.getMonitorNamesFn != nil {
+		return h.getMonitorNamesFn(timeoutMs)
+	}
+	if h.manage == nil {
+		return nil
+	}
+	return h.manage.GetMonitorNames(timeoutMs)
+}
+
+func (h *Http) subscribeLiveMonitor(monitorName string, width int, jpegQuality int) *pubsubmutex.Subscriber[*videosource.ProcessedImage] {
+	if h.subscribeLiveFn != nil {
+		return h.subscribeLiveFn(monitorName, width, jpegQuality)
+	}
+	if h.manage == nil {
+		return nil
+	}
+	return h.manage.Subscribe(monitorName, 2000, 1)
 }
 
 func getHttpDirectory() string {
@@ -85,7 +116,7 @@ func NewHttp(manage *manage.Manage) *Http {
 
 	h := &Http{
 		httpConfig:          conf,
-		fiber:               fiber.New(),
+		fiber:               newFiberApp(),
 		manage:              manage,
 		loginLogger:         &log.Logger{},
 		accessLogger:        &log.Logger{},
@@ -196,11 +227,11 @@ func (h *Http) setup() {
 	}
 
 	h.fiber.Use("/live/:name", func(c *fiber.Ctx) error {
-		monitorName := c.Params("name")
+		monitorName := strings.Clone(c.Params("name"))
 		c.Locals("monitorName", monitorName)
-		width := c.Query("width")
+		width := strings.Clone(c.Query("width"))
 		c.Locals("width", width)
-		quality := c.Query("quality")
+		quality := strings.Clone(c.Query("quality"))
 		c.Locals("jpegQuality", quality)
 		token := c.Query("token")
 		if token != "" {
@@ -214,14 +245,28 @@ func (h *Http) setup() {
 	}
 
 	h.fiber.Use("/live/:name", func(c *fiber.Ctx) error {
-		localsMonName := c.Locals("monitorName")
-		localsWidth := c.Locals("width")
-		localsJpegQuality := c.Locals("jpegQuality")
-		if localsMonName == nil || localsWidth == nil || localsJpegQuality == nil {
+		monitorName := strings.Clone(c.Params("name"))
+		if monitorName == "" {
+			if localsMonName, ok := c.Locals("monitorName").(string); ok {
+				monitorName = strings.Clone(localsMonName)
+			}
+		}
+		if monitorName == "" {
 			return c.Next()
 		}
-		monitorName := localsMonName.(string)
-		monitorList := h.manage.GetMonitorNames(2000)
+		widthStr := strings.Clone(c.Query("width"))
+		if widthStr == "" {
+			if localsWidth, ok := c.Locals("width").(string); ok {
+				widthStr = strings.Clone(localsWidth)
+			}
+		}
+		qualityStr := strings.Clone(c.Query("quality"))
+		if qualityStr == "" {
+			if localsJpegQuality, ok := c.Locals("jpegQuality").(string); ok {
+				qualityStr = strings.Clone(localsJpegQuality)
+			}
+		}
+		monitorList := h.getMonitorNames(2000)
 		for _, cur := range monitorList {
 			if cur == monitorName {
 				return c.Next()
@@ -230,11 +275,11 @@ func (h *Http) setup() {
 		for _, cur := range h.linkClients {
 			for _, lmonName := range cur.monitorNames {
 				if lmonName == monitorName {
-					width, err := strconv.Atoi(localsWidth.(string))
+					width, err := strconv.Atoi(widthStr)
 					if err != nil {
 						width = 0
 					}
-					jpegQuality, err := strconv.Atoi(localsJpegQuality.(string))
+					jpegQuality, err := strconv.Atoi(qualityStr)
 					if err != nil {
 						jpegQuality = 0
 					}
@@ -336,7 +381,7 @@ func (h *Http) indexHandler(c *fiber.Ctx) error {
 	tmpl := template.Must(template.ParseFiles(getHttpDirectory() + "templates/index.html"))
 	tmpl.Execute(buf, nil)
 	c.Set(fiber.HeaderContentType, fiber.MIMETextHTML)
-	return c.Send(buf.Bytes())
+	return c.Send(bytes.Clone(buf.Bytes()))
 }
 
 type authStatusResp struct {

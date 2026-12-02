@@ -294,7 +294,9 @@ func (l *linkClient) getContinuousFile(filename string, numRetries int) (found b
 }
 
 func (l *linkClient) forwardWebsocket(monName string, width int, jpegQuality int) func(*fiber.Ctx) error {
+	monName = strings.Clone(monName)
 	l.checkNeedLogin()
+	token := strings.Clone(l.token)
 	sockMonName := l.trimName(monName)
 	rawUrl := l.url + "/live/" + sockMonName
 	queryArgs := make([]string, 0)
@@ -322,8 +324,8 @@ func (l *linkClient) forwardWebsocket(monName string, width int, jpegQuality int
 	return websocket.New(func(c *websocket.Conn) {
 		dialer := gorillaWebsocket.DefaultDialer
 		headers := http.Header{}
-		if len(l.token) > 0 {
-			headers.Set("Authorization", "Bearer "+l.token)
+		if len(token) > 0 {
+			headers.Set("Authorization", "Bearer "+token)
 		}
 		connBackend, _, err := dialer.Dial(u.String(), headers)
 		if err != nil {

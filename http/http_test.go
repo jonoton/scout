@@ -2,17 +2,60 @@ package http
 
 import (
 	"encoding/json"
+	"fmt"
 	"html/template"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gofiber/fiber/v2"
+	gorillaWebsocket "github.com/gorilla/websocket"
+	pubsubmutex "github.com/jonoton/go-pubsubmutex"
+	"github.com/jonoton/go-videosource"
 )
+
+func newTestHttpServer(conf *Config) *Http {
+	h := &Http{
+		httpConfig:          conf,
+		fiber:               newFiberApp(),
+		loginLogger:         &log.Logger{},
+		accessLogger:        &log.Logger{},
+		linkClients:         make([]*linkClient, 0),
+		linkRetry:           2,
+		loginNeeded:         false,
+		loginSigningKey:     "test-key",
+		twoFactorCheck:      make(map[string]twoFactorAttempt),
+		twoFactorTimeoutSec: 60,
+		secTick:             time.NewTicker(time.Second),
+		done:                make(chan bool),
+	}
+	h.setup()
+	return h
+}
+
+func startTestFiberListener(t *testing.T, app *fiber.App) (addr string, shutdown func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to listen: %v", err)
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- app.Listener(ln)
+	}()
+	return ln.Addr().String(), func() {
+		_ = app.Shutdown()
+		<-errCh
+	}
+}
 
 func TestGetHttpDirectory(t *testing.T) {
 	dir := getHttpDirectory()
@@ -70,28 +113,16 @@ func TestRequiredLocalAssetsExist(t *testing.T) {
 	}
 }
 
-func TestAuthStatusEndpoints(t *testing.T) {
-	newTestHttp := func(conf *Config) *Http {
-		h := &Http{
-			httpConfig:          conf,
-			fiber:               fiber.New(),
-			loginLogger:         &log.Logger{},
-			accessLogger:        &log.Logger{},
-			linkClients:         make([]*linkClient, 0),
-			linkRetry:           2,
-			loginNeeded:         false,
-			loginSigningKey:     "test-key",
-			twoFactorCheck:      make(map[string]twoFactorAttempt),
-			twoFactorTimeoutSec: 60,
-			secTick:             time.NewTicker(time.Second),
-			done:                make(chan bool),
-		}
-		h.setup()
-		return h
+func TestFiberImmutableConfig(t *testing.T) {
+	app := newFiberApp()
+	if !app.Config().Immutable {
+		t.Fatalf("Expected Fiber Immutable config to be true")
 	}
+}
 
+func TestAuthStatusEndpoints(t *testing.T) {
 	// 1. Without users (loginNeeded = false)
-	hNoAuth := newTestHttp(&Config{})
+	hNoAuth := newTestHttpServer(&Config{})
 	defer func() {
 		close(hNoAuth.done)
 		hNoAuth.secTick.Stop()
@@ -126,7 +157,7 @@ func TestAuthStatusEndpoints(t *testing.T) {
 	}
 
 	// 2. With users (loginNeeded = true)
-	hWithAuth := newTestHttp(&Config{
+	hWithAuth := newTestHttpServer(&Config{
 		Users: []UserAuth{
 			{User: "testuser", Password: "testpassword"},
 		},
@@ -151,5 +182,351 @@ func TestAuthStatusEndpoints(t *testing.T) {
 	}
 	if resultWithAuth["required"] != true {
 		t.Errorf("Expected required=true, got %v", resultWithAuth["required"])
+	}
+}
+
+func TestLiveMonitorConcurrentWebsocketSubscriptions(t *testing.T) {
+	type liveSpec struct {
+		name            string
+		query           string
+		expectedWidth   int
+		expectedQuality int
+	}
+
+	specs := []liveSpec{
+		{name: "cam5", query: "width=640&quality=55", expectedWidth: 640, expectedQuality: 55},
+		{name: "cam7", query: "width=1280&quality=80", expectedWidth: 1280, expectedQuality: 80},
+		{name: "cam1", query: "width=320&quality=40", expectedWidth: 320, expectedQuality: 40},
+		{name: "cam2", query: "width=480&quality=45", expectedWidth: 480, expectedQuality: 45},
+		{name: "cam3", query: "width=800&quality=60", expectedWidth: 800, expectedQuality: 60},
+		{name: "cam4", query: "width=1024&quality=70", expectedWidth: 1024, expectedQuality: 70},
+		{name: "cam6", query: "width=1920&quality=90", expectedWidth: 1920, expectedQuality: 90},
+		{name: "cam8", query: "", expectedWidth: 640, expectedQuality: 50},
+		{name: "front_door", query: "width=720&quality=65", expectedWidth: 720, expectedQuality: 65},
+		{name: "back_yard", query: "width=960&quality=75", expectedWidth: 960, expectedQuality: 75},
+	}
+
+	monitorNames := make([]string, len(specs))
+	for i, s := range specs {
+		monitorNames[i] = s.name
+	}
+
+	type subKey struct {
+		name    string
+		width   int
+		quality int
+	}
+
+	var mu sync.Mutex
+	counts := make(map[subKey]int)
+	var mutatedErr string
+
+	h := newTestHttpServer(&Config{LimitPerSecond: 10000})
+	defer func() {
+		close(h.done)
+		h.secTick.Stop()
+	}()
+	h.getMonitorNamesFn = func(timeoutMs int) []string {
+		return monitorNames
+	}
+	h.subscribeLiveFn = func(monitorName string, width int, jpegQuality int) *pubsubmutex.Subscriber[*videosource.ProcessedImage] {
+		before := strings.Clone(monitorName)
+		time.Sleep(3 * time.Millisecond)
+		mu.Lock()
+		if monitorName != before {
+			mutatedErr = fmt.Sprintf("monitorName mutated during handler execution: %q -> %q", before, monitorName)
+		}
+		counts[subKey{name: monitorName, width: width, quality: jpegQuality}]++
+		mu.Unlock()
+		return nil
+	}
+
+	addr, shutdown := startTestFiberListener(t, h.fiber)
+	defer shutdown()
+
+	// Drive concurrent HTTP traffic alongside WebSocket upgrades to churn fasthttp RequestCtx pool.
+	stopChurn := make(chan struct{})
+	var churnWg sync.WaitGroup
+	churnWg.Add(1)
+	go func() {
+		defer churnWg.Done()
+		client := &http.Client{Timeout: time.Second}
+		for {
+			select {
+			case <-stopChurn:
+				return
+			default:
+				resp, err := client.Get("http://" + addr + "/heartbeat")
+				if err == nil {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+				}
+			}
+		}
+	}()
+
+	const rounds = 5
+	for r := 0; r < rounds; r++ {
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, len(specs))
+
+		for _, sp := range specs {
+			wg.Add(1)
+			go func(spec liveSpec) {
+				defer wg.Done()
+				<-start
+				wsURL := "ws://" + addr + "/live/" + spec.name
+				if spec.query != "" {
+					wsURL += "?" + spec.query
+				}
+				conn, _, err := gorillaWebsocket.DefaultDialer.Dial(wsURL, nil)
+				if err != nil {
+					errCh <- fmt.Errorf("dial %s: %w", wsURL, err)
+					return
+				}
+				defer conn.Close()
+				_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+				_, _, _ = conn.ReadMessage()
+			}(sp)
+		}
+
+		close(start)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("concurrent websocket open failed: %v", err)
+		}
+	}
+
+	close(stopChurn)
+	churnWg.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if mutatedErr != "" {
+		t.Fatal(mutatedErr)
+	}
+
+	total := 0
+	for _, c := range counts {
+		total += c
+	}
+	expectedTotal := rounds * len(specs)
+	if total != expectedTotal {
+		t.Fatalf("expected %d total subscriptions, got %d (%v)", expectedTotal, total, counts)
+	}
+	for _, sp := range specs {
+		key := subKey{name: sp.name, width: sp.expectedWidth, quality: sp.expectedQuality}
+		if counts[key] != rounds {
+			t.Errorf("expected %d subscriptions for %+v, got %d (all counts: %v)", rounds, key, counts[key], counts)
+		}
+	}
+}
+
+func TestLiveMonitorDirectConnParamsWithoutImmutable(t *testing.T) {
+	type subKey struct {
+		name    string
+		width   int
+		quality int
+	}
+
+	var mu sync.Mutex
+	counts := make(map[subKey]int)
+
+	// Intentionally use Fiber's default Immutable: false and skip c.Locals middleware
+	// to verify livemonitor.go safely reads params/queries directly from *websocket.Conn.
+	app := fiber.New()
+	h := &Http{
+		fiber: app,
+		subscribeLiveFn: func(monitorName string, width int, jpegQuality int) *pubsubmutex.Subscriber[*videosource.ProcessedImage] {
+			time.Sleep(3 * time.Millisecond)
+			mu.Lock()
+			counts[subKey{name: monitorName, width: width, quality: jpegQuality}]++
+			mu.Unlock()
+			return nil
+		},
+	}
+	app.Get("/live/:name", h.liveMonitor())
+
+	addr, shutdown := startTestFiberListener(t, app)
+	defer shutdown()
+
+	cases := []struct {
+		path            string
+		expectedName    string
+		expectedWidth   int
+		expectedQuality int
+	}{
+		{path: "/live/cam5?width=640&quality=55", expectedName: "cam5", expectedWidth: 640, expectedQuality: 55},
+		{path: "/live/cam7?width=1280&quality=80", expectedName: "cam7", expectedWidth: 1280, expectedQuality: 80},
+		{path: "/live/cam9", expectedName: "cam9", expectedWidth: 640, expectedQuality: 50},
+		{path: "/live/cam10?width=9999&quality=150", expectedName: "cam10", expectedWidth: 640, expectedQuality: 50},
+	}
+
+	const rounds = 4
+	for r := 0; r < rounds; r++ {
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, len(cases))
+
+		for _, tc := range cases {
+			wg.Add(1)
+			go func(path string) {
+				defer wg.Done()
+				<-start
+				conn, _, err := gorillaWebsocket.DefaultDialer.Dial("ws://"+addr+path, nil)
+				if err != nil {
+					errCh <- fmt.Errorf("dial %s: %w", path, err)
+					return
+				}
+				defer conn.Close()
+				_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+				_, _, _ = conn.ReadMessage()
+			}(tc.path)
+		}
+
+		close(start)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("concurrent websocket open failed: %v", err)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, tc := range cases {
+		key := subKey{name: tc.expectedName, width: tc.expectedWidth, quality: tc.expectedQuality}
+		if counts[key] != rounds {
+			t.Errorf("expected %d subscriptions for %+v, got %d (all counts: %v)", rounds, key, counts[key], counts)
+		}
+	}
+}
+
+func TestLiveMonitorConcurrentLinkForwarding(t *testing.T) {
+	upgrader := gorillaWebsocket.Upgrader{
+		CheckOrigin: func(r *http.Request) bool { return true },
+	}
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.WriteMessage(gorillaWebsocket.TextMessage, []byte(r.URL.RequestURI()))
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, _, _ = conn.ReadMessage()
+	}))
+	defer backend.Close()
+
+	h := newTestHttpServer(&Config{LimitPerSecond: 10000})
+	defer func() {
+		close(h.done)
+		h.secTick.Stop()
+	}()
+
+	lc := newLinkClient("remote", backend.URL, "", "")
+	lc.monitorNames = []string{"remote-cam5", "remote-cam7", "remote-cam8", "remote-cam9"}
+	h.linkClients = []*linkClient{lc}
+
+	addr, shutdown := startTestFiberListener(t, h.fiber)
+	defer shutdown()
+
+	cases := []struct {
+		clientPath          string
+		expectedBackendPath string
+	}{
+		{clientPath: "/live/remote-cam5?width=640&quality=55", expectedBackendPath: "/live/cam5?width=640&quality=55"},
+		{clientPath: "/live/remote-cam7?width=1280&quality=80", expectedBackendPath: "/live/cam7?width=1280&quality=80"},
+		{clientPath: "/live/remote-cam8?width=800&quality=60", expectedBackendPath: "/live/cam8?width=800&quality=60"},
+		{clientPath: "/live/remote-cam9?width=1920&quality=90", expectedBackendPath: "/live/cam9?width=1920&quality=90"},
+	}
+
+	const rounds = 4
+	for r := 0; r < rounds; r++ {
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errCh := make(chan error, len(cases))
+
+		for _, tc := range cases {
+			wg.Add(1)
+			go func(clientPath, expectedBackendPath string) {
+				defer wg.Done()
+				<-start
+				conn, _, err := gorillaWebsocket.DefaultDialer.Dial("ws://"+addr+clientPath, nil)
+				if err != nil {
+					errCh <- fmt.Errorf("dial %s: %w", clientPath, err)
+					return
+				}
+				defer conn.Close()
+				_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+				_, msg, err := conn.ReadMessage()
+				if err != nil {
+					errCh <- fmt.Errorf("read %s: %w", clientPath, err)
+					return
+				}
+				if got := string(msg); got != expectedBackendPath {
+					errCh <- fmt.Errorf("client %s received backend stream %q, want %q", clientPath, got, expectedBackendPath)
+				}
+			}(tc.clientPath, tc.expectedBackendPath)
+		}
+
+		close(start)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestIndexHandlerConcurrentRequests(t *testing.T) {
+	h := newTestHttpServer(&Config{LimitPerSecond: 10000})
+	defer func() {
+		close(h.done)
+		h.secTick.Stop()
+	}()
+
+	addr, shutdown := startTestFiberListener(t, h.fiber)
+	defer shutdown()
+
+	const workers = 16
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			client := &http.Client{Timeout: 2 * time.Second}
+			resp, err := client.Get("http://" + addr + "/")
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if resp.StatusCode != http.StatusOK {
+				errCh <- fmt.Errorf("unexpected status %d", resp.StatusCode)
+				return
+			}
+			if !strings.Contains(string(body), "<title>Scout</title>") {
+				errCh <- fmt.Errorf("unexpected index response body")
+			}
+		}()
+	}
+
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
 	}
 }

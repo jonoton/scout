@@ -3,6 +3,7 @@ package http
 import (
 	"context"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,6 +16,43 @@ import (
 	"github.com/jonoton/go-videosource"
 	"github.com/jonoton/go-websockets"
 )
+
+func parseLiveMonitorParams(c *websocket.Conn) (monitorName string, width int, jpegQuality int, ok bool) {
+	monitorName = c.Params("name")
+	if monitorName == "" {
+		if localsMonName, valid := c.Locals("monitorName").(string); valid {
+			monitorName = localsMonName
+		}
+	}
+	monitorName = strings.Clone(monitorName)
+	if monitorName == "" {
+		return "", 0, 0, false
+	}
+
+	widthStr := c.Query("width")
+	if widthStr == "" {
+		if localsWidth, valid := c.Locals("width").(string); valid {
+			widthStr = localsWidth
+		}
+	}
+	width, err := strconv.Atoi(widthStr)
+	if err != nil || width <= 0 || width > 3840 {
+		width = 640
+	}
+
+	qualityStr := c.Query("quality")
+	if qualityStr == "" {
+		if localsJpegQuality, valid := c.Locals("jpegQuality").(string); valid {
+			qualityStr = localsJpegQuality
+		}
+	}
+	jpegQuality, err = strconv.Atoi(qualityStr)
+	if err != nil || jpegQuality <= 0 || jpegQuality > 100 {
+		jpegQuality = 50
+	}
+
+	return monitorName, width, jpegQuality, true
+}
 
 // liveMonitor handles real-time video streaming via websocket
 // @Summary Live monitor websocket
@@ -29,34 +67,13 @@ import (
 // @Router /live/{name} [get]
 func (h *Http) liveMonitor() func(*fiber.Ctx) error {
 	return websocket.New(func(c *websocket.Conn) {
-		localsMonName := c.Locals("monitorName")
-		if localsMonName == nil {
+		monitorName, width, jpegQuality, ok := parseLiveMonitorParams(c)
+		if !ok {
 			log.Errorln("No monitor name")
 			return
 		}
-		localsWidth := c.Locals("width")
-		if localsWidth == nil {
-			log.Errorln("No width")
-			return
-		}
-		localsJpegQuality := c.Locals("jpegQuality")
-		if localsJpegQuality == nil {
-			log.Errorln("No jpeg quality")
-			return
-		}
 
-		monitorName := localsMonName.(string)
-
-		width, err := strconv.Atoi(localsWidth.(string))
-		if err != nil || width <= 0 || width > 3840 {
-			width = 640
-		}
-		jpegQuality, err := strconv.Atoi(localsJpegQuality.(string))
-		if err != nil || jpegQuality <= 0 || jpegQuality > 100 {
-			jpegQuality = 50
-		}
-
-		imagesSub := h.manage.Subscribe(monitorName, 2000, 1)
+		imagesSub := h.subscribeLiveMonitor(monitorName, width, jpegQuality)
 		if imagesSub == nil {
 			log.Errorln("Failed to subscribe to monitor", monitorName)
 			return
