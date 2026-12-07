@@ -1,6 +1,8 @@
 package http
 
 import (
+	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"html/template"
@@ -528,5 +530,187 @@ func TestIndexHandlerConcurrentRequests(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		t.Fatal(err)
+	}
+}
+
+func TestInfoNameHandlerHasAudio(t *testing.T) {
+	h := newTestHttpServer(&Config{LimitPerSecond: 10000})
+	defer func() {
+		close(h.done)
+		h.secTick.Stop()
+	}()
+	h.getMonitorFrameStatsFn = func(monitorName string, timeoutMs int) *videosource.FrameStatsCombo {
+		return &videosource.FrameStatsCombo{
+			In:  videosource.FrameStats{AcceptedPerSecond: 15},
+			Out: videosource.FrameStats{AcceptedPerSecond: 5},
+		}
+	}
+	h.getMonitorHasAudioFn = func(monitorName string, timeoutMs int) bool {
+		return monitorName == "cam-with-audio"
+	}
+
+	check := func(name string, wantAudio bool) {
+		t.Helper()
+		req, _ := http.NewRequest("GET", "http://localhost/info/"+name, nil)
+		resp, err := h.fiber.Test(req)
+		if err != nil {
+			t.Fatalf("GET /info/%s failed: %v", name, err)
+		}
+		if resp.StatusCode != fiber.StatusOK {
+			t.Fatalf("GET /info/%s status = %d, want 200", name, resp.StatusCode)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		var info monInfoResp
+		if err := json.Unmarshal(body, &info); err != nil {
+			t.Fatalf("unmarshal /info/%s: %v", name, err)
+		}
+		if info.Name != name || info.ReaderInFps != 15 || info.ReaderOutFps != 5 || info.HasAudio != wantAudio {
+			t.Errorf("GET /info/%s got %+v, want HasAudio=%v", name, info, wantAudio)
+		}
+	}
+
+	check("cam-with-audio", true)
+	check("cam-no-audio", false)
+}
+
+func TestLiveMonitorAudioWebsocketFraming(t *testing.T) {
+	ps := pubsubmutex.NewPubSub()
+	defer ps.Close()
+	pubsubmutex.RegisterTopic[videosource.AudioChunk](ps, "cam1-audio")
+
+	h := newTestHttpServer(&Config{LimitPerSecond: 10000})
+	defer func() {
+		close(h.done)
+		h.secTick.Stop()
+	}()
+	h.getMonitorNamesFn = func(timeoutMs int) []string {
+		return []string{"cam1"}
+	}
+	subReady := make(chan struct{}, 1)
+	h.subscribeLiveAudioFn = func(monitorName string) *pubsubmutex.Subscriber[videosource.AudioChunk] {
+		if monitorName != "cam1" {
+			return nil
+		}
+		sub, err := pubsubmutex.Subscribe[videosource.AudioChunk](ps, "cam1-audio", ps.GetUniqueSubscriberID(), 16)
+		if err != nil {
+			return nil
+		}
+		select {
+		case subReady <- struct{}{}:
+		default:
+		}
+		return sub
+	}
+
+	addr, shutdown := startTestFiberListener(t, h.fiber)
+	defer shutdown()
+
+	conn, _, err := gorillaWebsocket.DefaultDialer.Dial("ws://"+addr+"/live/cam1/audio", nil)
+	if err != nil {
+		t.Fatalf("dial /live/cam1/audio failed: %v", err)
+	}
+	defer conn.Close()
+
+	select {
+	case <-subReady:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for audio subscription")
+	}
+
+	pcm := []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}
+	wantPTS := 123456 * time.Microsecond
+	pubsubmutex.Publish(ps, pubsubmutex.Message[videosource.AudioChunk]{
+		Topic: "cam1-audio",
+		Data: videosource.AudioChunk{
+			Data:       pcm,
+			SampleRate: 16000,
+			Channels:   1,
+			PTS:        wantPTS,
+		},
+	})
+
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	msgType, frame, err := conn.ReadMessage()
+	if err != nil {
+		t.Fatalf("read audio frame failed: %v", err)
+	}
+	if msgType != gorillaWebsocket.BinaryMessage {
+		t.Fatalf("expected binary websocket message, got type %d", msgType)
+	}
+	if len(frame) != audioFrameHeaderSize+len(pcm) {
+		t.Fatalf("frame length = %d, want %d", len(frame), audioFrameHeaderSize+len(pcm))
+	}
+	if string(frame[0:4]) != "SCAF" {
+		t.Fatalf("magic = %q, want SCAF", string(frame[0:4]))
+	}
+	if gotRate := binary.LittleEndian.Uint32(frame[4:8]); gotRate != 16000 {
+		t.Errorf("sampleRate = %d, want 16000", gotRate)
+	}
+	if gotCh := binary.LittleEndian.Uint16(frame[8:10]); gotCh != 1 {
+		t.Errorf("channels = %d, want 1", gotCh)
+	}
+	if gotBits := binary.LittleEndian.Uint16(frame[10:12]); gotBits != 16 {
+		t.Errorf("bitsPerSample = %d, want 16", gotBits)
+	}
+	if gotPTS := int64(binary.LittleEndian.Uint64(frame[12:20])); gotPTS != wantPTS.Microseconds() {
+		t.Errorf("ptsUs = %d, want %d", gotPTS, wantPTS.Microseconds())
+	}
+	if !bytes.Equal(frame[audioFrameHeaderSize:], pcm) {
+		t.Errorf("pcm payload mismatch: got %x, want %x", frame[audioFrameHeaderSize:], pcm)
+	}
+}
+
+func TestLiveMonitorAudioLinkForwarding(t *testing.T) {
+	upgrader := gorillaWebsocket.Upgrader{
+		CheckOrigin: func(r *http.Request) bool { return true },
+	}
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.WriteMessage(gorillaWebsocket.TextMessage, []byte(r.URL.RequestURI()))
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, _, _ = conn.ReadMessage()
+	}))
+	defer backend.Close()
+
+	h := newTestHttpServer(&Config{LimitPerSecond: 10000})
+	defer func() {
+		close(h.done)
+		h.secTick.Stop()
+	}()
+
+	lc := newLinkClient("remote", backend.URL, "", "")
+	lc.monitorNames = []string{"remote-cam5", "remote-audio"}
+	h.linkClients = []*linkClient{lc}
+
+	addr, shutdown := startTestFiberListener(t, h.fiber)
+	defer shutdown()
+
+	cases := []struct {
+		clientPath          string
+		expectedBackendPath string
+	}{
+		{clientPath: "/live/remote-cam5/audio", expectedBackendPath: "/live/cam5/audio"},
+		{clientPath: "/live/remote-audio", expectedBackendPath: "/live/audio"},
+		{clientPath: "/live/remote-audio/audio", expectedBackendPath: "/live/audio/audio"},
+	}
+
+	for _, tc := range cases {
+		conn, _, err := gorillaWebsocket.DefaultDialer.Dial("ws://"+addr+tc.clientPath, nil)
+		if err != nil {
+			t.Fatalf("dial %s: %v", tc.clientPath, err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, msg, err := conn.ReadMessage()
+		conn.Close()
+		if err != nil {
+			t.Fatalf("read %s: %v", tc.clientPath, err)
+		}
+		if got := string(msg); got != tc.expectedBackendPath {
+			t.Errorf("client %s forwarded to %q, want %q", tc.clientPath, got, tc.expectedBackendPath)
+		}
 	}
 }

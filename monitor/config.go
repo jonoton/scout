@@ -15,6 +15,7 @@ type Config struct {
 	MaxSourceFps               int    `yaml:"maxSourceFps,omitempty"`
 	MaxOutputFps               int    `yaml:"maxOutputFps,omitempty"`
 	Quality                    int    `yaml:"quality,omitempty"`
+	Audio                      *bool  `yaml:"audio,omitempty"`
 	CaptureTimeoutMilliSeconds int    `yaml:"captureTimeoutMilliSeconds,omitempty"`
 	CaptureOptions             string `yaml:"captureOptions,omitempty"`
 	CaptureMaxFailureTolerance int    `yaml:"captureMaxFailureTolerance,omitempty"`
@@ -29,6 +30,14 @@ type Config struct {
 	AlertFilename              string `yaml:"alert,omitempty"`
 	RecordFilename             string `yaml:"record,omitempty"`
 	ContinuousFilename         string `yaml:"continuous,omitempty"`
+}
+
+// AudioEnabled reports whether audio capture is enabled (opt-in; defaults to false when omitted).
+func (c *Config) AudioEnabled() bool {
+	if c == nil || c.Audio == nil {
+		return false
+	}
+	return *c.Audio
 }
 
 // NewConfig creates a new Config
@@ -64,6 +73,15 @@ type RecordConfig struct {
 	FileType         string `yaml:"fileType,omitempty"`
 	BufferSeconds    int    `yaml:"bufferSeconds,omitempty"`
 	PortableOnly     bool   `yaml:"portableOnly,omitempty"`
+	Audio            *bool  `yaml:"audio,omitempty"`
+}
+
+// AudioEnabled reports whether recording audio is enabled (opt-in; defaults to false when omitted).
+func (c *RecordConfig) AudioEnabled() bool {
+	if c == nil || c.Audio == nil {
+		return false
+	}
+	return *c.Audio
 }
 
 // NewRecordConfig creates a new RecordConfig
@@ -92,6 +110,15 @@ type ContinuousConfig struct {
 	FileType         string `yaml:"fileType,omitempty"`
 	BufferSeconds    int    `yaml:"bufferSeconds,omitempty"`
 	PortableOnly     bool   `yaml:"portableOnly,omitempty"`
+	Audio            *bool  `yaml:"audio,omitempty"`
+}
+
+// AudioEnabled reports whether continuous recording audio is enabled (opt-in; defaults to false when omitted).
+func (c *ContinuousConfig) AudioEnabled() bool {
+	if c == nil || c.Audio == nil {
+		return false
+	}
+	return *c.Audio
 }
 
 // NewContinuousConfig creates a new ContinuousConfig

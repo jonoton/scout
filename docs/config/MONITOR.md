@@ -22,9 +22,10 @@ Every camera needs a source (`url` or `filename`) and both `maxSourceFps` and `m
 | `maxSourceFps` | int | **Yes** | none | Frames per second to read from the camera. |
 | `maxOutputFps` | int | **Yes** | none | Frames per second sent through detection, recording, and live view. Lower values use less CPU; `2` to `5` is typical. |
 | `quality` | int | No | `100` | JPEG quality (1 to 99) for frames Scout produces. Values outside that range keep `100`. |
+| `audio` | bool | No | `false` | Set to `true` to capture audio when the camera stream includes an audio track (opt-in). |
 
 {: .note }
-Scout handles video only. Audio from the camera stream is not played in live view or saved in recordings.
+When `audio: true` is enabled and the camera stream includes an audio track (for example AAC, G.711 μ-law/A-law, or Opus), Scout demuxes it over the same stream connection for live view and (when `audio: true` is also set in `record.yaml` / `continuous.yaml`) AAC audio in MP4 recordings. Cameras without an audio track continue working as video-only.
 
 ## Stream connection (URL sources only)
 

@@ -1,7 +1,15 @@
 let hostname = $(location).attr('host');
 let connected = false;
 let webSockets = {};
+let audioWebSockets = {};
+let sharedAudioContext = null;
+let audioGainNodes = {};
+let audioActiveSources = {};
+let audioNextTime = {};
+let audioReconnectDelay = {};
 let monitorPaused = {};
+let monitorAudioEnabled = {};
+let monitorHasAudio = {};
 let activeMonitors = [];
 
 $(document).ready(function () {
@@ -64,26 +72,135 @@ function applyGridColumns(cols) {
    $('#grid-current-label').text(labelText);
 }
 
+let heartbeatTimer = null;
+let heartbeatXhr = null;
+let heartbeatGen = 0;
+let connectionState = "connecting";
+
+function scheduleHeartbeat(delayMs) {
+   if (heartbeatTimer !== null) {
+      clearTimeout(heartbeatTimer);
+      heartbeatTimer = null;
+   }
+   heartbeatTimer = setTimeout(heartbeat, delayMs);
+}
+
+function abortHeartbeat() {
+   heartbeatGen++;
+   if (heartbeatTimer !== null) {
+      clearTimeout(heartbeatTimer);
+      heartbeatTimer = null;
+   }
+   if (heartbeatXhr !== null) {
+      try {
+         heartbeatXhr.abort();
+      } catch (e) {}
+      heartbeatXhr = null;
+   }
+}
+
+function setToolbarConnectedVisible(visible) {
+   if (visible) {
+      $('#grid-dropdown-container').removeClass('d-none').addClass('d-inline-block');
+      $('#cameras-filter-container').removeClass('d-none').addClass('d-inline-block');
+      $('#memory-body').removeClass('d-none');
+   } else {
+      $('#grid-dropdown-container').removeClass('d-inline-block').addClass('d-none');
+      $('#cameras-filter-container').removeClass('d-inline-block').addClass('d-none');
+      $('#memory-body').addClass('d-none');
+   }
+}
+
+function setConnectionState(state) {
+   if (connectionState === state && state !== "connected") {
+      return;
+   }
+   connectionState = state;
+   let pill = $('#status-pill');
+   pill.removeClass('connecting auth-required disconnected');
+
+   if (state === "connected") {
+      $('#status').text("Connected");
+      $('#memory').text("Loading RAM...");
+      setToolbarConnectedVisible(true);
+      $('#login-required-msg, #disconnected-msg').remove();
+   } else if (state === "auth-required") {
+      pill.addClass('auth-required');
+      $('#status').text("Login Required");
+      setToolbarConnectedVisible(false);
+      $('#monitor-container').html(`
+         <div class="empty-cameras" id="login-required-msg">
+            <h4>Login Required</h4>
+            <p>Sign in to view live cameras and system status.</p>
+            <button type="button" class="btn btn-sm btn-primary mt-2" data-toggle="modal" data-target="#login-modal">Login</button>
+         </div>
+      `);
+   } else if (state === "disconnected") {
+      pill.addClass('disconnected');
+      $('#status').text("Disconnected");
+      $('#memory').text("Offline");
+      setToolbarConnectedVisible(false);
+      $('#monitor-container').html(`
+         <div class="empty-cameras" id="disconnected-msg">
+            <h4>Disconnected</h4>
+            <p>Unable to reach Scout server. Retrying automatically...</p>
+         </div>
+      `);
+   } else {
+      pill.addClass('connecting');
+      $('#status').text("Connecting...");
+      setToolbarConnectedVisible(false);
+   }
+}
+
+function onLoginAccepted() {
+   abortHeartbeat();
+   if (!connected) {
+      setConnectionState("connecting");
+   }
+   heartbeat();
+}
+
+function onLoggedOut() {
+   abortHeartbeat();
+   if (connected) {
+      cleanup();
+      connected = false;
+   }
+   setConnectionState("auth-required");
+   scheduleHeartbeat(2000);
+}
+
 // Heartbeat & Connection Loop
 function heartbeat() {
-   $.ajax({
+   let gen = ++heartbeatGen;
+   heartbeatXhr = $.ajax({
       type: "GET",
       url: "heartbeat",
       timeout: 5000,
       error: function (request, error) {
+         if (gen !== heartbeatGen) {
+            return;
+         }
          if (connected) {
             cleanup();
          }
          connected = false;
          if (request.status === 401) {
             authRequired = true;
+            Cookies.remove("token");
             if (typeof updateAuthButtons === "function") {
                updateAuthButtons();
             }
-            logout();
+            setConnectionState("auth-required");
+         } else {
+            setConnectionState("disconnected");
          }
       },
       success: function (data) {
+         if (gen !== heartbeatGen) {
+            return true;
+         }
          if (!connected) {
             connected = true;
             initialize();
@@ -91,26 +208,25 @@ function heartbeat() {
          return true;
       },
       complete: function () {
-         setTimeout(heartbeat, 2000);
+         if (gen !== heartbeatGen) {
+            return;
+         }
+         heartbeatXhr = null;
+         scheduleHeartbeat(2000);
       }
    });
 }
 
 function initialize() {
-   let pill = $('#status-pill');
-   pill.removeClass('disconnected');
-   $('#status').text("Connected");
-   $('#memory-body').removeClass('d-none');
+   setConnectionState("connected");
    getMonitorList();
    getMemory();
 }
 
 function cleanup() {
    cleanupWebSockets();
-   let pill = $('#status-pill');
-   pill.addClass('disconnected');
-   $('#status').text("Disconnected");
-   $('#memory').text("Offline");
+   monitorAudioEnabled = {};
+   monitorHasAudio = {};
    $('#monitor-container').empty();
    updateCamerasDropdown([]);
    activeMonitors = [];
@@ -413,6 +529,11 @@ function renderSingleCameraCard(name) {
    let pauseIcon = isPaused ? '#icon-play' : '#icon-pause';
    let pauseTitle = isPaused ? 'Resume Stream' : 'Pause Stream';
    let pauseClass = isPaused ? 'btn-icon btn-pause is-paused' : 'btn-icon btn-pause';
+   let hasAudio = monitorHasAudio[name] || false;
+   let isUnmuted = monitorAudioEnabled[name] || false;
+   let audioIcon = isUnmuted ? '#icon-volume-on' : '#icon-volume-off';
+   let audioTitle = isUnmuted ? 'Mute Audio' : 'Unmute Audio';
+   let audioClass = 'btn-icon btn-audio' + (isUnmuted ? ' is-unmuted' : '') + (hasAudio ? '' : ' d-none');
    let settings = getStreamSettings(name);
    let resLabel = formatResLabel(settings.width);
    let badgeText = `${resLabel} • ${settings.quality}%`;
@@ -431,6 +552,9 @@ function renderSingleCameraCard(name) {
                </div>
             </div>
             <div class="camera-actions">
+               <button type="button" class="${audioClass}" id="${name}-audio-btn" data-monitor="${name}" title="${audioTitle}">
+                  <svg id="${name}-audio-icon"><use href="${audioIcon}"></use></svg>
+               </button>
                <button type="button" class="btn-icon btn-stream-settings" data-monitor="${name}" title="Stream Settings (Quality & Resolution)">
                   <svg><use href="#icon-settings"></use></svg>
                </button>
@@ -533,6 +657,9 @@ function hideCamera(name) {
       delete webSockets[name];
    }
 
+   monitorAudioEnabled[name] = false;
+   stopAudio(name);
+
    $(`#card-${name}`).remove();
    updateCamerasDropdownState();
 
@@ -569,6 +696,7 @@ function showAllCameras() {
 
 function clearAllCameras() {
    setHiddenCameras([...activeMonitors]);
+   monitorAudioEnabled = {};
    cleanupWebSockets();
    $('#monitor-container').empty();
    renderAllHiddenState();
@@ -576,6 +704,12 @@ function clearAllCameras() {
 }
 
 function attachCardEventListeners() {
+   // Audio Mute / Unmute Button
+   $('.btn-audio').off('click').on('click', function () {
+      let name = $(this).data('monitor');
+      toggleAudio(name);
+   });
+
    // Settings Button and Badge -> opens Stream Settings Modal
    $('.btn-stream-settings, .badge-stream-res').off('click').on('click', function (e) {
       e.stopPropagation();
@@ -617,6 +751,10 @@ function togglePause(name) {
       btn.attr('title', 'Pause Stream');
       $(`#${name}-pause-icon use`).attr('href', '#icon-pause');
       createWebSocket(name);
+      if (monitorAudioEnabled[name] && monitorHasAudio[name]) {
+         ensureAudioContext(name);
+         createAudioWebSocket(name);
+      }
    } else {
       // Pause
       monitorPaused[name] = true;
@@ -624,9 +762,63 @@ function togglePause(name) {
          webSockets[name].close();
          delete webSockets[name];
       }
+      stopAudio(name);
       btn.addClass('is-paused');
       btn.attr('title', 'Resume Stream');
       $(`#${name}-pause-icon use`).attr('href', '#icon-play');
+   }
+}
+
+function updateAudioButtonUI(name) {
+   let isUnmuted = monitorAudioEnabled[name] || false;
+   let btn = $(`#${name}-audio-btn`);
+   if (isUnmuted) {
+      btn.addClass('is-unmuted');
+      btn.attr('title', 'Mute Audio');
+      $(`#${name}-audio-icon use`).attr('href', '#icon-volume-on');
+   } else {
+      btn.removeClass('is-unmuted');
+      btn.attr('title', 'Unmute Audio');
+      $(`#${name}-audio-icon use`).attr('href', '#icon-volume-off');
+   }
+}
+
+function ensureAudioContext(name) {
+   let AudioCtx = window.AudioContext || window.webkitAudioContext;
+   if (!AudioCtx) return null;
+   if (!sharedAudioContext || sharedAudioContext.state === 'closed') {
+      sharedAudioContext = new AudioCtx();
+      audioGainNodes = {};
+      audioActiveSources = {};
+      audioNextTime = {};
+   }
+   if (sharedAudioContext.state === 'suspended') {
+      sharedAudioContext.resume().catch(function () {});
+   }
+   if (name && !audioGainNodes[name]) {
+      let gain = sharedAudioContext.createGain();
+      gain.gain.value = 1.0;
+      gain.connect(sharedAudioContext.destination);
+      audioGainNodes[name] = gain;
+      audioActiveSources[name] = [];
+      audioNextTime[name] = 0;
+   }
+   return sharedAudioContext;
+}
+
+function toggleAudio(name) {
+   if (monitorAudioEnabled[name]) {
+      monitorAudioEnabled[name] = false;
+      stopAudio(name);
+      updateAudioButtonUI(name);
+   } else {
+      monitorAudioEnabled[name] = true;
+      audioReconnectDelay[name] = 1500;
+      ensureAudioContext(name);
+      updateAudioButtonUI(name);
+      if (!monitorPaused[name]) {
+         createAudioWebSocket(name);
+      }
    }
 }
 
@@ -714,15 +906,209 @@ function createWebSocket(monitorName) {
    return ws;
 }
 
+// Live Audio WebSocket Streaming (Web Audio API, SCAF Int16LE PCM)
+const SCAF_HEADER_BYTES = 20;
+
+function createAudioWebSocket(monitorName) {
+   if (!connected || monitorPaused[monitorName] || !monitorAudioEnabled[monitorName]) return null;
+
+   if (audioWebSockets[monitorName] &&
+      (audioWebSockets[monitorName].readyState === WebSocket.OPEN ||
+       audioWebSockets[monitorName].readyState === WebSocket.CONNECTING)) {
+      return audioWebSockets[monitorName];
+   }
+
+   let jwt = Cookies.get("token") || "";
+   let wsPre = ('https:' === document.location.protocol ? 'wss' : 'ws');
+   let url = `${wsPre}://${hostname}/live/${encodeURIComponent(monitorName)}/audio?token=${jwt}`;
+
+   let ws = new WebSocket(url);
+   ws.binaryType = 'arraybuffer';
+   audioWebSockets[monitorName] = ws;
+   let receivedAudio = false;
+
+   ws.onmessage = function (evt) {
+      if (!monitorAudioEnabled[monitorName] || monitorPaused[monitorName]) return;
+      if (!(evt.data instanceof ArrayBuffer)) return;
+      receivedAudio = true;
+      audioReconnectDelay[monitorName] = 1500;
+      playAudioFrame(monitorName, evt.data);
+   };
+
+   ws.onclose = function () {
+      if (audioWebSockets[monitorName] === ws) {
+         delete audioWebSockets[monitorName];
+      }
+      if (connected && monitorAudioEnabled[monitorName] && !monitorPaused[monitorName] && monitorHasAudio[monitorName]) {
+         let delay = audioReconnectDelay[monitorName] || 1500;
+         if (!receivedAudio) {
+            audioReconnectDelay[monitorName] = Math.min(delay * 2, 15000);
+         }
+         setTimeout(createAudioWebSocket, delay, monitorName);
+      }
+   };
+
+   ws.onerror = function () {
+      try {
+         ws.close();
+      } catch (e) {}
+   };
+
+   return ws;
+}
+
+function playAudioFrame(monitorName, arrayBuffer) {
+   if (arrayBuffer.byteLength <= SCAF_HEADER_BYTES) return;
+   let view = new DataView(arrayBuffer);
+   // Verify "SCAF" magic
+   if (view.getUint8(0) !== 0x53 || view.getUint8(1) !== 0x43 ||
+       view.getUint8(2) !== 0x41 || view.getUint8(3) !== 0x46) {
+      return;
+   }
+   let sampleRate = view.getUint32(4, true);
+   let channels = view.getUint16(8, true);
+   let bitsPerSample = view.getUint16(10, true);
+   if (bitsPerSample !== 16 || sampleRate <= 0 || channels < 1 || channels > 2) {
+      return;
+   }
+
+   let pcmBytes = arrayBuffer.byteLength - SCAF_HEADER_BYTES;
+   let frameSize = channels * 2;
+   let numFrames = Math.floor(pcmBytes / frameSize);
+   if (numFrames <= 0) return;
+
+   let ctx = ensureAudioContext(monitorName);
+   if (!ctx) return;
+   let gain = audioGainNodes[monitorName];
+   if (!gain) return;
+
+   let now = ctx.currentTime;
+   let nextTime = audioNextTime[monitorName] || 0;
+   // Drop excess burst frames rather than scheduling on top of already-queued audio
+   if (nextTime > now + 0.45) {
+      return;
+   }
+   if (nextTime < now + 0.01) {
+      nextTime = now + 0.06;
+   }
+
+   let samples = new Int16Array(arrayBuffer, SCAF_HEADER_BYTES, numFrames * channels);
+   let audioBuffer;
+   try {
+      audioBuffer = ctx.createBuffer(channels, numFrames, sampleRate);
+      for (let ch = 0; ch < channels; ch++) {
+         let channelData = audioBuffer.getChannelData(ch);
+         for (let i = 0; i < numFrames; i++) {
+            channelData[i] = samples[i * channels + ch] / 32768.0;
+         }
+      }
+   } catch (e) {
+      // Fallback for older Safari builds that reject sample rates below 22050 Hz
+      if (sampleRate < 22050) {
+         try {
+            let upRate = sampleRate * 2;
+            let upFrames = numFrames * 2;
+            audioBuffer = ctx.createBuffer(channels, upFrames, upRate);
+            for (let ch = 0; ch < channels; ch++) {
+               let channelData = audioBuffer.getChannelData(ch);
+               for (let i = 0; i < numFrames; i++) {
+                  let cur = samples[i * channels + ch] / 32768.0;
+                  let nxt = (i + 1 < numFrames) ? (samples[(i + 1) * channels + ch] / 32768.0) : cur;
+                  channelData[i * 2] = cur;
+                  channelData[i * 2 + 1] = (cur + nxt) * 0.5;
+               }
+            }
+         } catch (e2) {
+            return;
+         }
+      } else {
+         return;
+      }
+   }
+
+   let source = ctx.createBufferSource();
+   source.buffer = audioBuffer;
+   source.connect(gain);
+
+   let activeList = audioActiveSources[monitorName];
+   if (!activeList) {
+      activeList = [];
+      audioActiveSources[monitorName] = activeList;
+   }
+   activeList.push(source);
+   source.onended = function () {
+      let list = audioActiveSources[monitorName];
+      if (!list) return;
+      let idx = list.indexOf(source);
+      if (idx >= 0) {
+         list.splice(idx, 1);
+      }
+   };
+
+   source.start(nextTime);
+   audioNextTime[monitorName] = nextTime + audioBuffer.duration;
+}
+
+function stopAudio(monitorName) {
+   if (audioWebSockets[monitorName]) {
+      try {
+         audioWebSockets[monitorName].onclose = null;
+         audioWebSockets[monitorName].onerror = null;
+         audioWebSockets[monitorName].close();
+      } catch (e) {}
+      delete audioWebSockets[monitorName];
+   }
+   if (audioActiveSources[monitorName]) {
+      let sources = audioActiveSources[monitorName];
+      audioActiveSources[monitorName] = [];
+      sources.forEach(function (src) {
+         try {
+            src.onended = null;
+            src.stop();
+            src.disconnect();
+         } catch (e) {}
+      });
+      delete audioActiveSources[monitorName];
+   }
+   if (audioGainNodes[monitorName]) {
+      try {
+         audioGainNodes[monitorName].disconnect();
+      } catch (e) {}
+      delete audioGainNodes[monitorName];
+   }
+   delete audioNextTime[monitorName];
+   delete audioReconnectDelay[monitorName];
+}
+
 function cleanupWebSockets() {
    Object.keys(webSockets).forEach(function (name) {
       if (webSockets[name]) {
          try {
+            webSockets[name].onclose = null;
+            webSockets[name].onerror = null;
             webSockets[name].close();
          } catch (e) {}
       }
    });
    webSockets = {};
+
+   Object.keys(audioWebSockets).forEach(function (name) {
+      stopAudio(name);
+   });
+   Object.keys(audioGainNodes).forEach(function (name) {
+      stopAudio(name);
+   });
+   if (sharedAudioContext) {
+      try {
+         sharedAudioContext.close();
+      } catch (e) {}
+      sharedAudioContext = null;
+   }
+   audioWebSockets = {};
+   audioGainNodes = {};
+   audioActiveSources = {};
+   audioNextTime = {};
+   audioReconnectDelay = {};
 }
 
 // Stats & Metrics
@@ -736,6 +1122,7 @@ function getMonitorInfo(monitorName) {
          if (data) {
             let inFps = data.ReaderInFps || 0;
             let outFps = data.ReaderOutFps || 0;
+            let hasAudio = Boolean(data.HasAudio);
 
             let inBadge = $(`#${monitorName}-reader-fps`);
             let outBadge = $(`#${monitorName}-process-fps`);
@@ -748,6 +1135,19 @@ function getMonitorInfo(monitorName) {
 
             if (inFps === 0) inBadge.addClass('fps-warn');
             if (outFps === 0) outBadge.addClass('fps-warn');
+
+            monitorHasAudio[monitorName] = hasAudio;
+            let audioBtn = $(`#${monitorName}-audio-btn`);
+            if (hasAudio) {
+               audioBtn.removeClass('d-none');
+            } else {
+               audioBtn.addClass('d-none');
+               if (monitorAudioEnabled[monitorName]) {
+                  monitorAudioEnabled[monitorName] = false;
+                  stopAudio(monitorName);
+                  updateAudioButtonUI(monitorName);
+               }
+            }
          }
       },
       complete: function () {

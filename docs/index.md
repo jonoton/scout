@@ -39,7 +39,7 @@ Scout connects to your IP cameras, watches for people, cars, and other objects, 
   <div class="feature-card">
     <span class="feature-kicker">Recording</span>
     <p class="feature-title">Clips and 24/7</p>
-    <p>Record when an object is seen, including a few seconds from before it appeared, or record around the clock. Old files are deleted automatically.</p>
+    <p>Record when an object is seen, including a few seconds from before it appeared, or record around the clock—with optional opt-in live and recorded audio. Old files are deleted automatically.</p>
   </div>
   <div class="feature-card">
     <span class="feature-kicker">Alerts</span>

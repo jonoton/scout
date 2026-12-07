@@ -18,8 +18,17 @@ import (
 )
 
 const topicMonitorImages = "topic-monitor-images"
+const topicMonitorAudio = "topic-monitor-audio"
 const topicGetMonitorFrameStats = "topic-get-monitor-frame-stats"
 const topicCurrentMonitorFrameStats = "topic-current-monitor-frame-stats"
+
+type delayedAudioChunk struct {
+	chunk videosource.AudioChunk
+}
+
+func (d delayedAudioChunk) CreatedTime() time.Time {
+	return d.chunk.CreatedTime
+}
 
 // Monitor contains the video source
 type Monitor struct {
@@ -80,6 +89,7 @@ func NewMonitor(name string, reader *videosource.VideoReader) *Monitor {
 		cancel:              make(chan struct{}),
 	}
 	pubsubmutex.RegisterTopic[*videosource.ProcessedImage](&m.pubsub, topicMonitorImages)
+	pubsubmutex.RegisterTopic[videosource.AudioChunk](&m.pubsub, topicMonitorAudio, pubsubmutex.TopicConfig{AllowDropping: true})
 	pubsubmutex.RegisterTopic[any](&m.pubsub, topicGetMonitorFrameStats)
 	pubsubmutex.RegisterTopic[*videosource.FrameStatsCombo](&m.pubsub, topicCurrentMonitorFrameStats)
 
@@ -165,19 +175,54 @@ func (m *Monitor) Start() {
 
 		faceOutputPtrChan := make(chan *videosource.ProcessedImage, m.bufferSize)
 
+		audioSub := m.reader.SubscribeAudio(256)
+		audioRawChan := make(chan delayedAudioChunk, 256)
+		go func() {
+			defer close(audioRawChan)
+			if audioSub == nil {
+				return
+			}
+			defer audioSub.Unsubscribe()
+			for {
+				select {
+				case <-m.cancel:
+					return
+				case msg, ok := <-audioSub.Ch:
+					if !ok {
+						return
+					}
+					item := delayedAudioChunk{chunk: msg.Data}
+					select {
+					case audioRawChan <- item:
+					default:
+						select {
+						case <-audioRawChan:
+						default:
+						}
+						select {
+						case audioRawChan <- item:
+						default:
+						}
+					}
+				}
+			}
+		}()
+
 		go convertToProcessImagePtrChan(m.cancel, faceOutput, faceOutputPtrChan, wg)
 		go motionToTensor(m.cancel, motionOutput, tensorInput, wg)
 		go tensorToFace(m.cancel, tensorOutput, faceInput, wg)
 		var delayBuffer *delaybuffer.Buffer[*videosource.ProcessedImage]
+		var audioDelayBuffer *delaybuffer.Buffer[delayedAudioChunk]
 		if m.delayBufferDuration > 0 {
 			tickMs := 5
 			if m.reader.MaxOutputFps > 0 {
 				tickMs = (1000 / m.reader.MaxOutputFps) / 2
 			}
 			delayBuffer = delaybuffer.NewBuffer(faceOutputPtrChan, m.delayBufferDuration, time.Duration(tickMs)*time.Millisecond)
-			go m.processResults(delayBuffer.Out, wg)
+			audioDelayBuffer = delaybuffer.NewBuffer(audioRawChan, m.delayBufferDuration, 20*time.Millisecond)
+			go m.processResults(delayBuffer.Out, audioDelayBuffer.Out, wg)
 		} else {
-			go m.processResults(faceOutputPtrChan, wg)
+			go m.processResults(faceOutputPtrChan, audioRawChan, wg)
 		}
 
 		readerOutput := m.reader.Start()
@@ -200,7 +245,27 @@ func (m *Monitor) Start() {
 
 		wg.Wait()
 		if delayBuffer != nil {
+			drainDone := make(chan struct{})
+			go func() {
+				defer close(drainDone)
+				for cur := range delayBuffer.Out {
+					if cur != nil {
+						cur.Cleanup()
+					}
+				}
+			}()
 			delayBuffer.Close()
+			<-drainDone
+		}
+		if audioDelayBuffer != nil {
+			drainDone := make(chan struct{})
+			go func() {
+				defer close(drainDone)
+				for range audioDelayBuffer.Out {
+				}
+			}()
+			audioDelayBuffer.Close()
+			<-drainDone
 		}
 		m.IsStale = true
 		log.Infoln("Done monitor", m.Name)
@@ -322,7 +387,7 @@ func convertToProcessImagePtrChan(cancel <-chan struct{}, inChan <-chan videosou
 	}
 }
 
-func (m *Monitor) processResults(inChan <-chan *videosource.ProcessedImage, wg *sync.WaitGroup) {
+func (m *Monitor) processResults(inChan <-chan *videosource.ProcessedImage, audioChan <-chan delayedAudioChunk, wg *sync.WaitGroup) {
 	if m.continuous != nil {
 		m.continuous.Start()
 	}
@@ -341,6 +406,42 @@ func (m *Monitor) processResults(inChan <-chan *videosource.ProcessedImage, wg *
 	staleTicker := time.NewTicker(time.Second)
 	staleSec := 0
 	lastTotal := 0
+	audioFormatSynced := false
+	syncAudioFormat := func(fmt videosource.AudioFormat) {
+		if audioFormatSynced || !fmt.IsValid() {
+			return
+		}
+		audioFormatSynced = true
+		if m.record != nil {
+			m.record.SetAudioFormat(fmt)
+		}
+		if m.continuous != nil {
+			m.continuous.SetAudioFormat(fmt)
+		}
+	}
+	const (
+		liveAudioLead     = 100 * time.Millisecond
+		maxLiveAudioQueue = 150
+	)
+	hasVideoPTS := false
+	var lastVideoPTS time.Duration
+	var lastVideoTime time.Time
+	var liveAudioQueue []videosource.AudioChunk
+	publishLiveAudio := func(chunk videosource.AudioChunk) {
+		pubsubmutex.Publish(&m.pubsub, pubsubmutex.Message[videosource.AudioChunk]{Topic: topicMonitorAudio, Data: chunk})
+	}
+	flushLiveAudio := func(maxPTS time.Duration) {
+		idx := 0
+		for idx < len(liveAudioQueue) && liveAudioQueue[idx].PTS <= maxPTS {
+			publishLiveAudio(liveAudioQueue[idx])
+			idx++
+		}
+		if idx > 0 {
+			rem := len(liveAudioQueue) - idx
+			copy(liveAudioQueue, liveAudioQueue[idx:])
+			liveAudioQueue = liveAudioQueue[:rem]
+		}
+	}
 ProcessLoop:
 	for {
 		select {
@@ -370,6 +471,45 @@ ProcessLoop:
 			}
 			cur := msg.Data
 			m.frameStatsCombo.Out = *cur
+		case aud, ok := <-audioChan:
+			if !ok {
+				audioChan = nil
+				continue
+			}
+			chunk := aud.chunk
+			if len(chunk.Data) == 0 {
+				continue
+			}
+			syncAudioFormat(chunk.Format())
+			if m.record != nil {
+				m.record.SendAudio(chunk)
+			}
+			if m.continuous != nil {
+				m.continuous.SendAudio(chunk)
+			}
+			if !hasVideoPTS || time.Since(lastVideoTime) > time.Second {
+				if len(liveAudioQueue) > 0 {
+					for _, q := range liveAudioQueue {
+						publishLiveAudio(q)
+					}
+					liveAudioQueue = liveAudioQueue[:0]
+				}
+				publishLiveAudio(chunk)
+			} else {
+				if len(liveAudioQueue) > 0 && chunk.PTS+2*time.Second < liveAudioQueue[len(liveAudioQueue)-1].PTS {
+					liveAudioQueue = liveAudioQueue[:0]
+				}
+				if len(liveAudioQueue) == 0 && chunk.PTS <= lastVideoPTS+liveAudioLead {
+					publishLiveAudio(chunk)
+				} else {
+					liveAudioQueue = append(liveAudioQueue, chunk)
+					if len(liveAudioQueue) > maxLiveAudioQueue {
+						drop := len(liveAudioQueue) - maxLiveAudioQueue
+						copy(liveAudioQueue, liveAudioQueue[drop:])
+						liveAudioQueue = liveAudioQueue[:maxLiveAudioQueue]
+					}
+				}
+			}
 		case cur, ok := <-inChan:
 			if !ok {
 				if cur != nil {
@@ -387,6 +527,9 @@ ProcessLoop:
 			if cur == nil {
 				continue
 			}
+			if !audioFormatSynced && m.reader != nil && m.reader.HasAudio() {
+				syncAudioFormat(m.reader.AudioFormat())
+			}
 			if m.alert != nil {
 				m.alert.Push(cur.Ref())
 			}
@@ -397,6 +540,16 @@ ProcessLoop:
 				m.continuous.Send(cur.Ref())
 			}
 			pubsubmutex.Publish(&m.pubsub, pubsubmutex.Message[*videosource.ProcessedImage]{Topic: topicMonitorImages, Data: cur.Ref()})
+			if cur.Original.HasPTS() {
+				vPTS := cur.Original.PTS()
+				if hasVideoPTS && vPTS+2*time.Second < lastVideoPTS {
+					liveAudioQueue = liveAudioQueue[:0]
+				}
+				hasVideoPTS = true
+				lastVideoPTS = vPTS
+				lastVideoTime = time.Now()
+				flushLiveAudio(lastVideoPTS + liveAudioLead)
+			}
 			cur.Cleanup()
 		case <-m.cancel:
 			if inChan != nil {
@@ -493,6 +646,34 @@ func (m *Monitor) Subscribe(bufferSize int) (result *pubsubmutex.Subscriber[*vid
 		result = r
 	}
 	return
+}
+
+// SubscribeAudio subscribes to synchronized PCM audio chunks from this monitor
+func (m *Monitor) SubscribeAudio(bufferSize int) (result *pubsubmutex.Subscriber[videosource.AudioChunk]) {
+	if bufferSize <= 0 {
+		bufferSize = 64
+	}
+	r, err := pubsubmutex.Subscribe[videosource.AudioChunk](&m.pubsub, topicMonitorAudio, m.pubsub.GetUniqueSubscriberID(), bufferSize)
+	if err == nil && r != nil {
+		result = r
+	}
+	return
+}
+
+// HasAudio reports whether this monitor's source provides an active audio stream
+func (m *Monitor) HasAudio() bool {
+	if m.reader == nil {
+		return false
+	}
+	return m.reader.HasAudio()
+}
+
+// AudioFormat returns the normalized PCM audio format for this monitor
+func (m *Monitor) AudioFormat() videosource.AudioFormat {
+	if m.reader == nil {
+		return videosource.AudioFormat{}
+	}
+	return m.reader.AudioFormat()
 }
 
 // GetMonitorFrameStats returns the monitor's frame stats

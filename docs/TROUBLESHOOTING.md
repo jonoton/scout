@@ -83,6 +83,13 @@ Set `loginSigningKey` in [`http.yaml`]({{ site.baseurl }}{% link config/HTTP.md 
 
 Turn on WebSocket support in the proxy. See [Remote access]({{ site.baseurl }}{% link RECIPES.md %}#remote-access-with-a-reverse-proxy).
 
+## No audio in live view or recordings
+
+1. Audio capture is opt-in. Set `audio: true` in the [camera file]({{ site.baseurl }}{% link config/MONITOR.md %}) for live audio, and also set `audio: true` in [`record.yaml` / `continuous.yaml`]({{ site.baseurl }}{% link config/RECORDING_ALERTS.md %}) to include AAC audio in recordings.
+2. Confirm the camera stream includes an audio track (for example with VLC or `ffprobe`). Cameras without an audio track run as video-only.
+3. In the web client, cameras start muted by default. Click the speaker button on a camera card to unmute (the button only appears when the camera is streaming audio).
+4. For recordings, use a container that supports AAC audio (such as the default `mp4`).
+
 ## Still stuck?
 
 [Open an issue on GitHub](https://github.com/jonoton/scout/issues).

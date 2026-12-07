@@ -216,6 +216,25 @@ func (t *Tensor) Run(input <-chan videosource.ProcessedImage) <-chan videosource
 		default:
 		}
 
+		if t.Skip {
+			for {
+				select {
+				case <-t.cancel:
+					return
+				case cur, ok := <-input:
+					if !ok {
+						return
+					}
+					select {
+					case <-t.cancel:
+						cur.Cleanup()
+						return
+					case r <- cur:
+					}
+				}
+			}
+		}
+
 		modelFile := getModelPath(t.modelFile)
 		configFile := getModelPath(t.configFile)
 		if modelFile == "" || configFile == "" {

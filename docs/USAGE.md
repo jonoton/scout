@@ -20,6 +20,7 @@ Open `http://<server-ip>:8080` in any browser. If [logins]({{ site.baseurl }}{% 
 **Each camera card:**
 
 - Live view, with input and output frame rates.
+- **Mute / Unmute** (shown automatically when a camera streams audio; muted by default) to listen to live audio.
 - **Pause / Resume** to stop streaming a camera and save bandwidth.
 - **Fullscreen** to view one camera.
 - **Settings** to pick the stream resolution (320p, 480p, 640p, 960p, 720p HD, or 1080p FHD; default 640p) and JPEG quality (25%, 50%, 75%, or 90%; default 50%). **Apply to All Cameras** copies the choice to every camera.

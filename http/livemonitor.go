@@ -2,6 +2,7 @@ package http
 
 import (
 	"context"
+	"encoding/binary"
 	"strconv"
 	"strings"
 	"sync"
@@ -192,4 +193,155 @@ func writeOut(c *websocket.Conn, img *videosource.ProcessedImage, width int, jpe
 	zipped := gzip.Encode(imgArray, nil)
 	err := c.WriteMessage(websocket.BinaryMessage, zipped)
 	return err == nil
+}
+
+const audioFrameHeaderSize = 20
+
+// encodeAudioFrame packs a PCM AudioChunk into a 20-byte "SCAF" binary frame:
+//
+//	[0..3]   "SCAF" magic
+//	[4..7]   uint32 sampleRate (LE)
+//	[8..9]   uint16 channels (LE)
+//	[10..11] uint16 bitsPerSample = 16 (LE)
+//	[12..19] int64  ptsMicroseconds (LE)
+//	[20..]   raw signed 16-bit little-endian interleaved PCM
+func encodeAudioFrame(chunk videosource.AudioChunk) []byte {
+	if len(chunk.Data) == 0 || !chunk.Format().IsValid() {
+		return nil
+	}
+	frame := make([]byte, audioFrameHeaderSize+len(chunk.Data))
+	copy(frame[0:4], "SCAF")
+	binary.LittleEndian.PutUint32(frame[4:8], uint32(chunk.SampleRate))
+	binary.LittleEndian.PutUint16(frame[8:10], uint16(chunk.Channels))
+	binary.LittleEndian.PutUint16(frame[10:12], 16)
+	binary.LittleEndian.PutUint64(frame[12:20], uint64(chunk.PTS.Microseconds()))
+	copy(frame[audioFrameHeaderSize:], chunk.Data)
+	return frame
+}
+
+func parseLiveAudioMonitorName(c *websocket.Conn) (monitorName string, ok bool) {
+	monitorName = c.Params("name")
+	if monitorName == "" {
+		if localsMonName, valid := c.Locals("monitorName").(string); valid {
+			monitorName = localsMonName
+		}
+	}
+	monitorName = strings.Clone(monitorName)
+	if monitorName == "" {
+		return "", false
+	}
+	return monitorName, true
+}
+
+// liveMonitorAudio handles real-time PCM audio streaming via websocket
+// @Summary Live monitor audio websocket
+// @Description Real-time PCM audio stream via websocket (binary SCAF header + Int16LE PCM).
+// @Tags Monitor
+// @Security ApiKeyAuth
+// @Param name path string true "Monitor Name"
+// @Param token query string false "Auth Token"
+// @Success 101 {string} string "Switching Protocols"
+// @Router /live/{name}/audio [get]
+func (h *Http) liveMonitorAudio() func(*fiber.Ctx) error {
+	return websocket.New(func(c *websocket.Conn) {
+		monitorName, ok := parseLiveAudioMonitorName(c)
+		if !ok {
+			log.Errorln("No monitor name for audio")
+			return
+		}
+
+		audioSub := h.subscribeLiveAudio(monitorName)
+		if audioSub == nil {
+			log.Errorln("Failed to subscribe to monitor audio", monitorName)
+			return
+		}
+
+		websocketName := monitorName + "-audio-" + audioSub.ID
+		log.Infoln("Audio Websocket opened", websocketName)
+		socketCtx, socketCancel := context.WithCancel(context.Background())
+		sourceCtx, sourceCancel := context.WithCancel(context.Background())
+
+		outCh := make(chan videosource.AudioChunk, 64)
+
+		go func() {
+			defer sourceCancel()
+			timeoutTick := time.NewTicker(time.Second * 6)
+			defer timeoutTick.Stop()
+			rx := 0
+			var unsubOnce sync.Once
+			unsubFunc := func() {
+				audioSub.Unsubscribe()
+			}
+			defer unsubOnce.Do(unsubFunc)
+		SourceLoop:
+			for {
+				select {
+				case <-socketCtx.Done():
+					unsubOnce.Do(unsubFunc)
+					break SourceLoop
+				case msg, ok := <-audioSub.Ch:
+					if !ok {
+						break SourceLoop
+					}
+					if len(msg.Data.Data) == 0 || !msg.Data.Format().IsValid() {
+						continue
+					}
+					if socketCtx.Err() != nil {
+						unsubOnce.Do(unsubFunc)
+						break SourceLoop
+					}
+					rx++
+					select {
+					case outCh <- msg.Data:
+					default:
+						// Drop oldest queued chunk to keep live audio low-latency.
+						select {
+						case <-outCh:
+						default:
+						}
+						select {
+						case outCh <- msg.Data:
+						default:
+						}
+					}
+				case <-timeoutTick.C:
+					if rx == 0 {
+						unsubOnce.Do(unsubFunc)
+						break SourceLoop
+					}
+					rx = 0
+				}
+			}
+		}()
+
+		receive := func(msgType int, data []byte) {
+			// Nothing
+		}
+		send := func(ctx context.Context, c *websocket.Conn) {
+		SendLoop:
+			for {
+				select {
+				case <-ctx.Done():
+					break SendLoop
+				case <-sourceCtx.Done():
+					c.Close()
+					break SendLoop
+				case chunk := <-outCh:
+					frame := encodeAudioFrame(chunk)
+					if len(frame) == 0 {
+						continue
+					}
+					if err := c.WriteMessage(websocket.BinaryMessage, frame); err != nil {
+						break SendLoop
+					}
+				}
+			}
+		}
+		cleanup := func() {
+			<-sourceCtx.Done()
+			log.Infoln("Audio Websocket closed", websocketName)
+		}
+
+		websockets.Run(socketCtx, socketCancel, c, receive, send, cleanup)
+	})
 }

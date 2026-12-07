@@ -6,6 +6,8 @@ definitions:
     type: object
   http.monInfoResp:
     properties:
+      HasAudio:
+        type: boolean
       Name:
         type: string
       ReaderInFps:
@@ -228,6 +230,30 @@ paths:
       security:
       - ApiKeyAuth: []
       summary: Live monitor websocket
+      tags:
+      - Monitor
+  /live/{name}/audio:
+    get:
+      description: Real-time PCM audio stream via websocket (binary SCAF header +
+        Int16LE PCM).
+      parameters:
+      - description: Monitor Name
+        in: path
+        name: name
+        required: true
+        type: string
+      - description: Auth Token
+        in: query
+        name: token
+        type: string
+      responses:
+        "101":
+          description: Switching Protocols
+          schema:
+            type: string
+      security:
+      - ApiKeyAuth: []
+      summary: Live monitor audio websocket
       tags:
       - Monitor
   /login:

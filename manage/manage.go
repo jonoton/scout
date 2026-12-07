@@ -27,12 +27,25 @@ import (
 const topicAddMon = "topic-add-mon"
 const topicRemoveMon = "topic-remove-mon"
 const topicGetMonitorSubscribe = "topic-manage-get-monitor-subscribe"
+const topicGetMonitorSubscribeAudio = "topic-manage-get-monitor-subscribe-audio"
 const topicGetMonitorNames = "topic-get-monitor-names"
 const topicCurrentMonitorNames = "topic-current-monitor-names"
 const topicGetMonitorFrameStats = "topic-get-monitor-frame-stats"
 const topicCurrentMonitorFrameStats = "topic-current-monitor-frame-stats"
+const topicGetMonitorHasAudio = "topic-get-monitor-has-audio"
 const topicGetMonitorAlertTimes = "topic-get-monitor-alert-times"
 const topicCurrentMonitorAlertTimes = "topic-current-monitor-alert-times"
+
+type monitorHasAudioReq struct {
+	monitorName string
+	respCh      chan bool
+}
+
+type subscribeAudioReq struct {
+	monitorName string
+	bufferSize  int
+	respCh      chan *pubsubmutex.Subscriber[videosource.AudioChunk]
+}
 
 // Manage contains all the monitors and manages them
 type Manage struct {
@@ -92,10 +105,12 @@ func NewManage() *Manage {
 	pubsubmutex.RegisterTopic[*monitor.Monitor](&m.pubsub, topicAddMon)
 	pubsubmutex.RegisterTopic[*monitor.Monitor](&m.pubsub, topicRemoveMon)
 	pubsubmutex.RegisterTopic[subscribeMonitor](&m.pubsub, topicGetMonitorSubscribe)
+	pubsubmutex.RegisterTopic[subscribeAudioReq](&m.pubsub, topicGetMonitorSubscribeAudio)
 	pubsubmutex.RegisterTopic[any](&m.pubsub, topicGetMonitorNames)
 	pubsubmutex.RegisterTopic[[]string](&m.pubsub, topicCurrentMonitorNames)
 	pubsubmutex.RegisterTopic[string](&m.pubsub, topicGetMonitorFrameStats)
 	pubsubmutex.RegisterTopic[*videosource.FrameStatsCombo](&m.pubsub, topicCurrentMonitorFrameStats)
+	pubsubmutex.RegisterTopic[monitorHasAudioReq](&m.pubsub, topicGetMonitorHasAudio)
 	pubsubmutex.RegisterTopic[any](&m.pubsub, topicGetMonitorAlertTimes)
 	pubsubmutex.RegisterTopic[map[string]monitor.AlertTimes](&m.pubsub, topicCurrentMonitorAlertTimes)
 
@@ -153,6 +168,44 @@ func (m *Manage) pubMonitorFrameStats(monitorName string) {
 	} else {
 		pubsubmutex.Publish(&m.pubsub,
 			pubsubmutex.Message[*videosource.FrameStatsCombo]{Topic: topicCurrentMonitorFrameStats, Data: nil})
+	}
+}
+
+// GetMonitorHasAudio reports whether the named monitor has an active audio stream
+func (m *Manage) GetMonitorHasAudio(monitorName string, timeoutMs int) bool {
+	if timeoutMs <= 0 {
+		timeoutMs = 1000
+	}
+	req := monitorHasAudioReq{
+		monitorName: monitorName,
+		respCh:      make(chan bool, 1),
+	}
+	if err := pubsubmutex.Publish(&m.pubsub, pubsubmutex.Message[monitorHasAudioReq]{
+		Topic: topicGetMonitorHasAudio,
+		Data:  req,
+	}); err != nil {
+		return false
+	}
+	timer := time.NewTimer(time.Duration(timeoutMs) * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case hasAudio := <-req.respCh:
+		return hasAudio
+	case <-timer.C:
+		return false
+	case <-m.done:
+		return false
+	}
+}
+
+func (m *Manage) handleMonitorHasAudio(req monitorHasAudioReq) {
+	hasAudio := false
+	if mon, found := m.mons[req.monitorName]; found {
+		hasAudio = mon.HasAudio()
+	}
+	select {
+	case req.respCh <- hasAudio:
+	default:
 	}
 }
 
@@ -217,7 +270,9 @@ func (m *Manage) setupMonitor(name string, configPath string) (mon *monitor.Moni
 	}
 	var video videosource.VideoSource
 	if monConf.Filename != "" {
-		video = videosource.NewFileSource(monConf.Filename, monConf.Filename)
+		fileSource := videosource.NewFileSource(monConf.Filename, monConf.Filename)
+		fileSource.SetAudioEnabled(monConf.AudioEnabled())
+		video = fileSource
 	} else if monConf.URL != "" {
 		ipcamSource := videosource.NewIPCamSource(name, monConf.URL)
 		captureTimeoutMs := monConf.CaptureTimeoutMilliSeconds
@@ -231,6 +286,7 @@ func (m *Manage) setupMonitor(name string, configPath string) (mon *monitor.Moni
 		if monConf.CaptureMaxFailureTolerance > 0 {
 			ipcamSource.SetMaxFailureTolerance(monConf.CaptureMaxFailureTolerance)
 		}
+		ipcamSource.SetAudioEnabled(monConf.AudioEnabled())
 		video = ipcamSource
 	} else {
 		log.Errorln("No video source for", name)
@@ -358,6 +414,40 @@ func (m *Manage) subscribe(subMon subscribeMonitor) (result *pubsubmutex.Subscri
 	return
 }
 
+// SubscribeAudio subscribes to a monitor's synchronized PCM audio chunks
+func (m *Manage) SubscribeAudio(monitorName string, timeoutMs int, bufferSize int) (result *pubsubmutex.Subscriber[videosource.AudioChunk]) {
+	if timeoutMs <= 0 {
+		timeoutMs = 2000
+	}
+	req := subscribeAudioReq{
+		monitorName: monitorName,
+		bufferSize:  bufferSize,
+		respCh:      make(chan *pubsubmutex.Subscriber[videosource.AudioChunk], 1),
+	}
+	if err := pubsubmutex.Publish(&m.pubsub, pubsubmutex.Message[subscribeAudioReq]{
+		Topic: topicGetMonitorSubscribeAudio,
+		Data:  req,
+	}); err != nil {
+		return nil
+	}
+	timer := time.NewTimer(time.Duration(timeoutMs) * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case sub := <-req.respCh:
+		return sub
+	case <-timer.C:
+		return nil
+	case <-m.done:
+		return nil
+	}
+}
+func (m *Manage) subscribeAudio(req subscribeAudioReq) (result *pubsubmutex.Subscriber[videosource.AudioChunk]) {
+	if mon, ok := m.mons[req.monitorName]; ok {
+		result = mon.SubscribeAudio(req.bufferSize)
+	}
+	return
+}
+
 func (m *Manage) doCheckStaleMonitors() {
 	staleList := make([]*monitor.Monitor, 0)
 	for _, cur := range m.mons {
@@ -410,10 +500,14 @@ func (m *Manage) run() {
 		defer removeMonSub.Unsubscribe()
 		getMonitorSubscribeSub, _ := pubsubmutex.Subscribe[subscribeMonitor](&m.pubsub, topicGetMonitorSubscribe, m.pubsub.GetUniqueSubscriberID(), 10)
 		defer getMonitorSubscribeSub.Unsubscribe()
+		getMonitorSubscribeAudioSub, _ := pubsubmutex.Subscribe[subscribeAudioReq](&m.pubsub, topicGetMonitorSubscribeAudio, m.pubsub.GetUniqueSubscriberID(), 10)
+		defer getMonitorSubscribeAudioSub.Unsubscribe()
 		getMonNamesSub, _ := pubsubmutex.Subscribe[any](&m.pubsub, topicGetMonitorNames, m.pubsub.GetUniqueSubscriberID(), 10)
 		defer getMonNamesSub.Unsubscribe()
 		getMonFrameStatsSub, _ := pubsubmutex.Subscribe[string](&m.pubsub, topicGetMonitorFrameStats, m.pubsub.GetUniqueSubscriberID(), 10)
 		defer getMonFrameStatsSub.Unsubscribe()
+		getMonHasAudioSub, _ := pubsubmutex.Subscribe[monitorHasAudioReq](&m.pubsub, topicGetMonitorHasAudio, m.pubsub.GetUniqueSubscriberID(), 32)
+		defer getMonHasAudioSub.Unsubscribe()
 		getMonAlertTimesSub, _ := pubsubmutex.Subscribe[any](&m.pubsub, topicGetMonitorAlertTimes, m.pubsub.GetUniqueSubscriberID(), 10)
 		defer getMonAlertTimesSub.Unsubscribe()
 
@@ -445,6 +539,19 @@ func (m *Manage) run() {
 					pubsubmutex.Message[*pubsubmutex.Subscriber[*videosource.ProcessedImage]]{
 						Topic: subMon.responseTopicName, Data: sub},
 				)
+			case msg, ok := <-getMonitorSubscribeAudioSub.Ch:
+				if !ok {
+					continue
+				}
+				req := msg.Data
+				sub := m.subscribeAudio(req)
+				select {
+				case req.respCh <- sub:
+				default:
+					if sub != nil {
+						sub.Unsubscribe()
+					}
+				}
 			case _, ok := <-getMonNamesSub.Ch:
 				if !ok {
 					continue
@@ -456,6 +563,11 @@ func (m *Manage) run() {
 				}
 				name := msg.Data
 				m.pubMonitorFrameStats(name)
+			case msg, ok := <-getMonHasAudioSub.Ch:
+				if !ok {
+					continue
+				}
+				m.handleMonitorHasAudio(msg.Data)
 			case _, ok := <-getMonAlertTimesSub.Ch:
 				if !ok {
 					continue

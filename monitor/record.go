@@ -154,6 +154,22 @@ func (r *Record) deleteWhenFull() {
 	}
 }
 
+// SetAudioFormat sets the audio format on the underlying VideoWriter when audio recording is enabled
+func (r *Record) SetAudioFormat(format videosource.AudioFormat) {
+	if r == nil || r.writer == nil || !r.RecordConf.AudioEnabled() {
+		return
+	}
+	r.writer.SetAudioFormat(format)
+}
+
+// SendAudio forwards a normalized PCM audio chunk to the VideoWriter when audio recording is enabled
+func (r *Record) SendAudio(chunk videosource.AudioChunk) {
+	if r == nil || r.writer == nil || !r.RecordConf.AudioEnabled() {
+		return
+	}
+	r.writer.SendAudio(chunk)
+}
+
 // Send a processed image to buffer
 func (r *Record) Send(img *videosource.ProcessedImage) {
 	pubsubmutex.Publish(&r.pubsub,

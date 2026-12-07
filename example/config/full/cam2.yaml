@@ -4,6 +4,7 @@ url: "rtsp://USER:PASS@IP:PORT/SUB_URL"
 maxSourceFps: 8
 maxOutputFps: 2
 quality: 100
+audio: true
 staleTimeout: 20
 staleMaxRetry: 10
 bufferSeconds: 4

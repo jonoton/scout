@@ -87,10 +87,30 @@ body {
    border: 1px solid rgba(16, 185, 129, 0.3);
 }
 
-.status-pill.disconnected {
+.status-pill.connecting {
+   background-color: rgba(59, 130, 246, 0.15);
+   color: #60a5fa;
+   border-color: rgba(59, 130, 246, 0.3);
+}
+
+.status-pill.auth-required {
    background-color: rgba(245, 158, 11, 0.15);
    color: var(--color-warning);
-   border-color: rgba(245, 158, 11, 0.3);
+   border-color: rgba(245, 158, 11, 0.35);
+}
+
+.status-pill.auth-required .status-dot {
+   animation: none;
+}
+
+.status-pill.disconnected {
+   background-color: rgba(239, 68, 68, 0.15);
+   color: var(--color-danger);
+   border-color: rgba(239, 68, 68, 0.35);
+}
+
+.status-pill.disconnected .status-dot {
+   animation: none;
 }
 
 .status-dot {
@@ -539,6 +559,18 @@ body {
    color: #fbbf24;
    background: rgba(245, 158, 11, 0.28);
    border-color: rgba(245, 158, 11, 0.7);
+}
+
+.btn-audio.is-unmuted {
+   color: var(--color-success);
+   background: rgba(16, 185, 129, 0.18);
+   border-color: rgba(16, 185, 129, 0.45);
+}
+
+.btn-audio.is-unmuted:hover {
+   color: #34d399;
+   background: rgba(16, 185, 129, 0.28);
+   border-color: rgba(16, 185, 129, 0.7);
 }
 
 @keyframes pause-pulse {

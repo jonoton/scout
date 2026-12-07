@@ -39,6 +39,7 @@ Records a clip whenever [object detection]({{ site.baseurl }}{% link config/DETE
 | `codec` | string | No | `mp4v` | Video codec as a 4-character [FourCC](https://fourcc.org/codecs.php) code. Must be supported by your OpenCV/FFmpeg build. |
 | `fileType` | string | No | `mp4` | File extension. |
 | `bufferSeconds` | int | No | `0` | Seconds of frames to buffer before the recorder, to absorb short CPU spikes. |
+| `audio` | bool | No | `false` | Set to `true` to include synchronized AAC audio in recorded clips when the camera provides an audio track (requires `audio: true` in the monitor config). |
 
 ```yaml
 recordObjects: true
@@ -63,6 +64,7 @@ Records around the clock in back-to-back segments.
 | `codec` | string | No | `mp4v` | Video codec (4-character FourCC). |
 | `fileType` | string | No | `mp4` | File extension. |
 | `bufferSeconds` | int | No | `0` | Seconds of frames to buffer before the recorder. |
+| `audio` | bool | No | `false` | Set to `true` to include synchronized AAC audio in continuous segments when the camera provides an audio track (requires `audio: true` in the monitor config). |
 
 ```yaml
 maxSec: 300

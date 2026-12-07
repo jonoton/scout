@@ -24,7 +24,7 @@ The repository includes a [VS Code dev container](https://github.com/jonoton/sco
 
 - Git
 - Go **1.27.3** or newer (see [`go.mod`](https://github.com/jonoton/scout/blob/master/go.mod))
-- OpenCV, built through GoCV **v0.43.0**. GoCV's `make install` downloads and compiles OpenCV, which needs build tools (`build-essential`, `cmake`, `pkg-config`) and FFmpeg/GTK development packages. The [`Dockerfile`](https://github.com/jonoton/scout/blob/master/Dockerfile) lists the exact Ubuntu packages.
+- OpenCV, built through GoCV **v0.43.0**, plus FFmpeg **5.1+** development libraries (`libavformat`, `libavcodec`, `libavutil`, `libswresample`, `libswscale`) and `pkg-config` for audio/video demuxing and muxing. GoCV's `make install` downloads and compiles OpenCV, which needs build tools (`build-essential`, `cmake`, `pkg-config`) and FFmpeg/GTK development packages. The [`Dockerfile`](https://github.com/jonoton/scout/blob/master/Dockerfile) lists the exact Ubuntu packages.
 
 ### Steps
 

@@ -165,9 +165,15 @@ function acceptLogin(c) {
   Cookies.set("token", c, { secure: true, sameSite: "Strict" });
   authRequired = true;
   updateAuthButtons();
+  if (typeof onLoginAccepted === "function") {
+    onLoginAccepted();
+  }
 }
 
 function logout() {
   Cookies.remove("token");
   updateAuthButtons();
+  if (typeof onLoggedOut === "function") {
+    onLoggedOut();
+  }
 }

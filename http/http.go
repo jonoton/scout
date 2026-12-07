@@ -45,22 +45,25 @@ import (
 
 // Http manages the http server
 type Http struct {
-	httpConfig          *Config
-	fiber               *fiber.App
-	manage              *manage.Manage
-	loginLogger         *log.Logger
-	accessLogger        *log.Logger
-	linkClients         []*linkClient
-	linkRetry           int
-	loginNeeded         bool
-	loginSigningKey     string
-	twoFactorCheck      map[string]twoFactorAttempt
-	twoFactorMu         sync.Mutex
-	twoFactorTimeoutSec int
-	secTick             *time.Ticker
-	done                chan bool
-	getMonitorNamesFn   func(timeoutMs int) []string
-	subscribeLiveFn     func(monitorName string, width int, jpegQuality int) *pubsubmutex.Subscriber[*videosource.ProcessedImage]
+	httpConfig             *Config
+	fiber                  *fiber.App
+	manage                 *manage.Manage
+	loginLogger            *log.Logger
+	accessLogger           *log.Logger
+	linkClients            []*linkClient
+	linkRetry              int
+	loginNeeded            bool
+	loginSigningKey        string
+	twoFactorCheck         map[string]twoFactorAttempt
+	twoFactorMu            sync.Mutex
+	twoFactorTimeoutSec    int
+	secTick                *time.Ticker
+	done                   chan bool
+	getMonitorNamesFn      func(timeoutMs int) []string
+	getMonitorFrameStatsFn func(monitorName string, timeoutMs int) *videosource.FrameStatsCombo
+	getMonitorHasAudioFn   func(monitorName string, timeoutMs int) bool
+	subscribeLiveFn        func(monitorName string, width int, jpegQuality int) *pubsubmutex.Subscriber[*videosource.ProcessedImage]
+	subscribeLiveAudioFn   func(monitorName string) *pubsubmutex.Subscriber[videosource.AudioChunk]
 }
 
 func newFiberApp() *fiber.App {
@@ -79,6 +82,26 @@ func (h *Http) getMonitorNames(timeoutMs int) []string {
 	return h.manage.GetMonitorNames(timeoutMs)
 }
 
+func (h *Http) getMonitorFrameStats(monitorName string, timeoutMs int) *videosource.FrameStatsCombo {
+	if h.getMonitorFrameStatsFn != nil {
+		return h.getMonitorFrameStatsFn(monitorName, timeoutMs)
+	}
+	if h.manage == nil {
+		return nil
+	}
+	return h.manage.GetMonitorFrameStats(monitorName, timeoutMs)
+}
+
+func (h *Http) getMonitorHasAudio(monitorName string, timeoutMs int) bool {
+	if h.getMonitorHasAudioFn != nil {
+		return h.getMonitorHasAudioFn(monitorName, timeoutMs)
+	}
+	if h.manage == nil {
+		return false
+	}
+	return h.manage.GetMonitorHasAudio(monitorName, timeoutMs)
+}
+
 func (h *Http) subscribeLiveMonitor(monitorName string, width int, jpegQuality int) *pubsubmutex.Subscriber[*videosource.ProcessedImage] {
 	if h.subscribeLiveFn != nil {
 		return h.subscribeLiveFn(monitorName, width, jpegQuality)
@@ -87,6 +110,16 @@ func (h *Http) subscribeLiveMonitor(monitorName string, width int, jpegQuality i
 		return nil
 	}
 	return h.manage.Subscribe(monitorName, 2000, 1)
+}
+
+func (h *Http) subscribeLiveAudio(monitorName string) *pubsubmutex.Subscriber[videosource.AudioChunk] {
+	if h.subscribeLiveAudioFn != nil {
+		return h.subscribeLiveAudioFn(monitorName)
+	}
+	if h.manage == nil {
+		return nil
+	}
+	return h.manage.SubscribeAudio(monitorName, 2000, 64)
 }
 
 func getHttpDirectory() string {
@@ -272,9 +305,14 @@ func (h *Http) setup() {
 				return c.Next()
 			}
 		}
+		rest := strings.TrimPrefix(strings.TrimSuffix(c.Path(), "/"), "/live/")
+		isAudioRoute := strings.Contains(rest, "/") && strings.HasSuffix(rest, "/audio")
 		for _, cur := range h.linkClients {
 			for _, lmonName := range cur.monitorNames {
 				if lmonName == monitorName {
+					if isAudioRoute {
+						return cur.forwardAudioWebsocket(monitorName)(c)
+					}
 					width, err := strconv.Atoi(widthStr)
 					if err != nil {
 						width = 0
@@ -290,6 +328,7 @@ func (h *Http) setup() {
 		return c.Next()
 	})
 
+	h.fiber.Get("/live/:name/audio", h.liveMonitorAudio())
 	h.fiber.Get("/live/:name", h.liveMonitor())
 
 	h.fiber.Get("/heartbeat", h.heartbeatHandler)
@@ -455,12 +494,13 @@ func (h *Http) infoNameHandler(c *fiber.Ctx) error {
 		ReaderInFps:  0,
 		ReaderOutFps: 0,
 	}
-	frameStatsCombo := h.manage.GetMonitorFrameStats(monitorName, 1000)
+	frameStatsCombo := h.getMonitorFrameStats(monitorName, 1000)
 	if frameStatsCombo == nil {
 		return c.SendStatus(fiber.StatusInternalServerError)
 	}
 	data.ReaderInFps = frameStatsCombo.In.AcceptedPerSecond
 	data.ReaderOutFps = frameStatsCombo.Out.AcceptedPerSecond
+	data.HasAudio = h.getMonitorHasAudio(monitorName, 1000)
 	return c.JSON(data)
 }
 

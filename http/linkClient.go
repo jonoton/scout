@@ -128,6 +128,7 @@ type monInfoResp struct {
 	Name         string
 	ReaderInFps  int
 	ReaderOutFps int
+	HasAudio     bool
 }
 
 func (l *linkClient) getMonInfo(name string, numRetries int) (found bool, result monInfoResp) {
@@ -297,7 +298,7 @@ func (l *linkClient) forwardWebsocket(monName string, width int, jpegQuality int
 	monName = strings.Clone(monName)
 	l.checkNeedLogin()
 	token := strings.Clone(l.token)
-	sockMonName := l.trimName(monName)
+	sockMonName := url.PathEscape(l.trimName(monName))
 	rawUrl := l.url + "/live/" + sockMonName
 	queryArgs := make([]string, 0)
 	if width > 0 {
@@ -315,7 +316,26 @@ func (l *linkClient) forwardWebsocket(monName string, width int, jpegQuality int
 		}
 		rawUrl = rawUrl + curArg
 	}
-	u, _ := url.Parse(rawUrl)
+	return l.forwardRawWebsocket(rawUrl, monName, token)
+}
+
+func (l *linkClient) forwardAudioWebsocket(monName string) func(*fiber.Ctx) error {
+	monName = strings.Clone(monName)
+	l.checkNeedLogin()
+	token := strings.Clone(l.token)
+	sockMonName := url.PathEscape(l.trimName(monName))
+	rawUrl := l.url + "/live/" + sockMonName + "/audio"
+	return l.forwardRawWebsocket(rawUrl, monName, token)
+}
+
+func (l *linkClient) forwardRawWebsocket(rawUrl string, monName string, token string) func(*fiber.Ctx) error {
+	u, err := url.Parse(rawUrl)
+	if err != nil || u == nil || u.Host == "" {
+		log.Warnf("Invalid link Websocket URL for %s: %v", monName, err)
+		return func(c *fiber.Ctx) error {
+			return c.SendStatus(fiber.StatusBadGateway)
+		}
+	}
 	if u.Scheme == "https" {
 		u.Scheme = "wss"
 	} else {

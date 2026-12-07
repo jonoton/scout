@@ -120,3 +120,76 @@ func TestStaleRetryExhaustion(t *testing.T) {
 		t.Errorf("Expected 0 active monitors when retry is exhausted, got %d", len(m.mons))
 	}
 }
+
+func TestGetMonitorHasAudioConcurrentNoCrossTalk(t *testing.T) {
+	m := &Manage{
+		mons:       make(monitor.Map),
+		manageConf: Config{},
+		wtr:        watcher.New(100 * time.Millisecond),
+		pubsub:     *pubsubmutex.NewPubSub(),
+		cancel:     make(chan bool),
+		done:       make(chan bool),
+	}
+	pubsubmutex.RegisterTopic[monitorHasAudioReq](&m.pubsub, topicGetMonitorHasAudio)
+
+	// Run a minimal dispatcher matching Manage.run's handleMonitorHasAudio
+	sub, err := pubsubmutex.Subscribe[monitorHasAudioReq](&m.pubsub, topicGetMonitorHasAudio, m.pubsub.GetUniqueSubscriberID(), 64)
+	if err != nil {
+		t.Fatalf("subscribe failed: %v", err)
+	}
+	defer sub.Unsubscribe()
+
+	stop := make(chan struct{})
+	go func() {
+		defer close(m.done)
+		for {
+			select {
+			case <-stop:
+				return
+			case msg, ok := <-sub.Ch:
+				if !ok {
+					return
+				}
+				// Simulate cam-audio=true, cam-silent=false with slight staggered response
+				req := msg.Data
+				hasAud := req.monitorName == "cam-audio"
+				select {
+				case req.respCh <- hasAud:
+				default:
+				}
+			}
+		}
+	}()
+	defer close(stop)
+
+	const workers = 20
+	errCh := make(chan string, workers*2)
+	doneCh := make(chan struct{}, workers*2)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer func() { doneCh <- struct{}{} }()
+			for j := 0; j < 10; j++ {
+				if !m.GetMonitorHasAudio("cam-audio", 1000) {
+					errCh <- "cam-audio returned false (cross-talk)"
+					return
+				}
+			}
+		}()
+		go func() {
+			defer func() { doneCh <- struct{}{} }()
+			for j := 0; j < 10; j++ {
+				if m.GetMonitorHasAudio("cam-silent", 1000) {
+					errCh <- "cam-silent returned true (cross-talk)"
+					return
+				}
+			}
+		}()
+	}
+	for i := 0; i < workers*2; i++ {
+		<-doneCh
+	}
+	close(errCh)
+	for msg := range errCh {
+		t.Fatal(msg)
+	}
+}

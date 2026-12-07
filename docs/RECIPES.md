@@ -23,7 +23,7 @@ Set up [logins]({{ site.baseurl }}{% link config/HTTP.md %}#logins), ideally wit
 
 1. **Forward ports.** On your router, forward ports 80 and 443 to the machine running the proxy.
 2. **Run a reverse proxy** such as [Nginx Proxy Manager](https://nginxproxymanager.com/), Caddy, or Traefik. Route your domain to `http://<scout-ip>:8080` and request a Let's Encrypt certificate.
-3. **Allow WebSockets.** Live video uses WebSocket connections on `/live/<camera>`. In Nginx Proxy Manager, turn on **Websockets Support** for the host; in plain Nginx, pass the `Upgrade` and `Connection` headers.
+3. **Allow WebSockets.** Live video and audio use WebSocket connections on `/live/<camera>` and `/live/<camera>/audio`. In Nginx Proxy Manager, turn on **Websockets Support** for the host; in plain Nginx, pass the `Upgrade` and `Connection` headers.
 4. **Keep your domain pointed home (optional).** If your home IP address changes, run a dynamic DNS client such as [ddclient](https://ddclient.net/).
 
 [`docker-compose.rpi.reverse-proxy.yml`](https://github.com/jonoton/scout/blob/master/example/recipes/docker-compose.rpi.reverse-proxy.yml) runs Nginx Proxy Manager (admin UI on port 81), its MariaDB database, and ddclient on a Raspberry Pi.

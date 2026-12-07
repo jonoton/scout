@@ -340,6 +340,43 @@ const docTemplate = `{
                 }
             }
         },
+        "/live/{name}/audio": {
+            "get": {
+                "security": [
+                    {
+                        "ApiKeyAuth": []
+                    }
+                ],
+                "description": "Real-time PCM audio stream via websocket (binary SCAF header + Int16LE PCM).",
+                "tags": [
+                    "Monitor"
+                ],
+                "summary": "Live monitor audio websocket",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Monitor Name",
+                        "name": "name",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Auth Token",
+                        "name": "token",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "101": {
+                        "description": "Switching Protocols",
+                        "schema": {
+                            "type": "string"
+                        }
+                    }
+                }
+            }
+        },
         "/login": {
             "post": {
                 "description": "Authenticate user and return a JWT token or two-factor options.",
@@ -504,6 +541,9 @@ const docTemplate = `{
         "http.monInfoResp": {
             "type": "object",
             "properties": {
+                "HasAudio": {
+                    "type": "boolean"
+                },
                 "Name": {
                     "type": "string"
                 },

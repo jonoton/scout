@@ -182,6 +182,25 @@ func (f *Face) Run(input <-chan videosource.ProcessedImage) <-chan videosource.P
 		default:
 		}
 
+		if f.Skip {
+			for {
+				select {
+				case <-f.cancel:
+					return
+				case cur, ok := <-input:
+					if !ok {
+						return
+					}
+					select {
+					case <-f.cancel:
+						cur.Cleanup()
+						return
+					case r <- cur:
+					}
+				}
+			}
+		}
+
 		modelFile := getModelPath(f.modelFile)
 		configFile := getModelPath(f.configFile)
 		if modelFile == "" || configFile == "" {
