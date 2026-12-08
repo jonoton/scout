@@ -1043,4 +1043,3 @@ func TestMonitorMaxDetectionFpsCadence(t *testing.T) {
 		t.Fatalf("expected >=5 detection offers over ~400ms at maxDetectionFps=10 on 30fps input, got %d", offered)
 	}
 }
-

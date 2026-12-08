@@ -235,11 +235,11 @@ func TestNewConfigFractionalMinPercentage(t *testing.T) {
 func TestMotionAreaFilterAllowsTallStandingPerson(t *testing.T) {
 	m := NewMotion("tall-person-test")
 	m.SetConfig(&Config{
-		ScaleWidth:        320,
-		MinimumPercentage: 1,
-		MaximumPercentage: 25,
-		ThresholdPercent:  40, // also verifies shadow clamping doesn't suppress real foreground
-		NoiseReduction:    5,
+		ScaleWidth:          320,
+		MinimumPercentage:   1,
+		MaximumPercentage:   25,
+		ThresholdPercent:    40, // also verifies shadow clamping doesn't suppress real foreground
+		NoiseReduction:      5,
 		MergeOverlapPercent: -1,
 		MergeDistance:       -1,
 	})

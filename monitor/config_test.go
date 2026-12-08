@@ -175,4 +175,3 @@ asyncPortable: true
 		t.Errorf("expected all ContinuousConfig high-fps flags true, got %+v", contConf)
 	}
 }
-

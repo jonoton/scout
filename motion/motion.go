@@ -303,8 +303,8 @@ func (m *Motion) Run(input <-chan videosource.Image) <-chan videosource.Processe
 			if m.minMotionFrames > 1 {
 				currentCells := make(map[image.Point]bool)
 				for _, rect := range candidates {
-					for x := rect.Min.X / gridSize; x <= rect.Max.X / gridSize; x++ {
-						for y := rect.Min.Y / gridSize; y <= rect.Max.Y / gridSize; y++ {
+					for x := rect.Min.X / gridSize; x <= rect.Max.X/gridSize; x++ {
+						for y := rect.Min.Y / gridSize; y <= rect.Max.Y/gridSize; y++ {
 							currentCells[image.Pt(x, y)] = true
 						}
 					}
@@ -318,8 +318,8 @@ func (m *Motion) Run(input <-chan videosource.Image) <-chan videosource.Processe
 
 				for _, rect := range candidates {
 					keep := false
-					for x := rect.Min.X / gridSize; x <= rect.Max.X / gridSize; x++ {
-						for y := rect.Min.Y / gridSize; y <= rect.Max.Y / gridSize; y++ {
+					for x := rect.Min.X / gridSize; x <= rect.Max.X/gridSize; x++ {
+						for y := rect.Min.Y / gridSize; y <= rect.Max.Y/gridSize; y++ {
 							if cellFrames[image.Pt(x, y)] >= m.minMotionFrames {
 								keep = true
 								break

@@ -769,4 +769,3 @@ func TestInfoNameDetectionStats(t *testing.T) {
 		t.Fatalf("expected DetectionFps/DetectionDrops omitted when zero/nil, got %s", string(body2))
 	}
 }
-

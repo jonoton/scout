@@ -400,7 +400,7 @@ func (t *Tensor) Run(input <-chan videosource.ProcessedImage) <-chan videosource
 					for oIndex, curObj := range result.Objects {
 						objRect := curObj.Rect
 						if fPercent, oPercent := videosource.RectOverlap(finalRect, objRect); (strings.EqualFold(desc, curObj.Description) && (fPercent >= t.sameOverlapPercentage || oPercent >= t.sameOverlapPercentage)) ||
-						(!strings.EqualFold(desc, curObj.Description) && fPercent >= t.sameOverlapPercentage && oPercent >= t.sameOverlapPercentage) {
+							(!strings.EqualFold(desc, curObj.Description) && fPercent >= t.sameOverlapPercentage && oPercent >= t.sameOverlapPercentage) {
 							newObj = false
 							descPri, descMinConf := t.priorityInfo(desc)
 							curPri, _ := t.priorityInfo(curObj.Description)

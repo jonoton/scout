@@ -45,20 +45,20 @@ import (
 
 // Http manages the http server
 type Http struct {
-	httpConfig             *Config
-	fiber                  *fiber.App
-	manage                 *manage.Manage
-	loginLogger            *log.Logger
-	accessLogger           *log.Logger
-	linkClients            []*linkClient
-	linkRetry              int
-	loginNeeded            bool
-	loginSigningKey        string
-	twoFactorCheck         map[string]twoFactorAttempt
-	twoFactorMu            sync.Mutex
-	twoFactorTimeoutSec    int
-	secTick                *time.Ticker
-	done                   chan bool
+	httpConfig                 *Config
+	fiber                      *fiber.App
+	manage                     *manage.Manage
+	loginLogger                *log.Logger
+	accessLogger               *log.Logger
+	linkClients                []*linkClient
+	linkRetry                  int
+	loginNeeded                bool
+	loginSigningKey            string
+	twoFactorCheck             map[string]twoFactorAttempt
+	twoFactorMu                sync.Mutex
+	twoFactorTimeoutSec        int
+	secTick                    *time.Ticker
+	done                       chan bool
 	getMonitorNamesFn          func(timeoutMs int) []string
 	getMonitorFrameStatsFn     func(monitorName string, timeoutMs int) *videosource.FrameStatsCombo
 	getMonitorHasAudioFn       func(monitorName string, timeoutMs int) bool
