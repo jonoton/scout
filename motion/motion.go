@@ -16,7 +16,7 @@ type Motion struct {
 	Skip                bool
 	padding             int
 	scaleWidth          int
-	minimumPercentage   int
+	minimumPercentage   float64
 	maximumPercentage   int
 	maxMotions          int
 	overloadPercent     int
@@ -45,12 +45,12 @@ func NewMotion(name string) *Motion {
 		Name:                name,
 		padding:             0,
 		scaleWidth:          320,
-		minimumPercentage:   2,
+		minimumPercentage:   1,
 		maximumPercentage:   75,
 		maxMotions:          20,
 		overloadPercent:     90,
-		thresholdPercent:    40,
-		noiseReduction:      11, // odd number
+		thresholdPercent:    55,
+		noiseReduction:      5, // odd number
 		highlightColor:      "purple",
 		highlightThickness:  3,
 		backgroundHistory:   500,
@@ -226,8 +226,13 @@ func (m *Motion) Run(input <-chan videosource.Image) <-chan videosource.Processe
 			matThresh := gocv.NewMat()
 			// obtain foreground only
 			mog2.Apply(blurMat, &matDelta)
-			// threshold range is 0-255, lower is more sensitive
+			// threshold range is 0-255, lower is more sensitive.
+			// MOG2 encodes shadow pixels as 127 when detectShadows is enabled,
+			// so keep the threshold above 127 to prevent shadows from passing as motion.
 			threshold := 255 * m.thresholdPercent / 100
+			if m.detectShadows && threshold < 128 {
+				threshold = 128
+			}
 			gocv.Threshold(matDelta, &matThresh, float32(threshold), 255, gocv.ThresholdBinary)
 			matDelta.Close()
 
@@ -241,14 +246,10 @@ func (m *Motion) Run(input <-chan videosource.Image) <-chan videosource.Processe
 			matThresh.Close()
 			imgWidth := scaledImg.Width()
 			imgHeight := scaledImg.Height()
-			imageArea := imgHeight * imgWidth
-			overloadArea := float64(imageArea * m.overloadPercent / 100)
-			minimumArea := float64(imageArea * m.minimumPercentage / 100)
-			maximumArea := float64(imageArea * m.maximumPercentage / 100)
-			minimumWidth := imgWidth * m.minimumPercentage / 100
-			maximumWidth := imgWidth * m.maximumPercentage / 100
-			minimumHeight := imgHeight * m.minimumPercentage / 100
-			maximumHeight := imgHeight * m.maximumPercentage / 100
+			imageArea := float64(imgHeight * imgWidth)
+			overloadArea := imageArea * float64(m.overloadPercent) / 100.0
+			minimumArea := imageArea * m.minimumPercentage / 100.0
+			maximumArea := imageArea * float64(m.maximumPercentage) / 100.0
 
 			// 1. Check for overload and collect initial bounding rects
 			overload := false
@@ -287,19 +288,11 @@ func (m *Motion) Run(input <-chan videosource.Image) <-chan videosource.Processe
 				rects = mergeRectangles(rects, m.mergeOverlapPercent, m.mergeDistance)
 			}
 
-			// 3. Filter merged rects by area and dimensions to get candidates
+			// 3. Filter merged rects by area to get candidates
 			var candidates []image.Rectangle
 			for _, rect := range rects {
 				rectArea := float64(rect.Dx() * rect.Dy())
 				if rectArea < minimumArea || rectArea > maximumArea {
-					continue
-				}
-				rectWidth := rect.Dx()
-				rectHeight := rect.Dy()
-				if rectWidth < minimumWidth || rectWidth > maximumWidth {
-					continue
-				}
-				if rectHeight < minimumHeight || rectHeight > maximumHeight {
 					continue
 				}
 				candidates = append(candidates, rect)

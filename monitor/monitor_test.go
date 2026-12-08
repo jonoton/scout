@@ -580,6 +580,67 @@ func TestMonitorLiveViewExactFrameOverlay(t *testing.T) {
 	mon.clearInFlightDetections()
 }
 
+func TestMonitorLiveViewZeroOverlayTimeout(t *testing.T) {
+	mon := NewMonitor("zero-overlay-cam", nil)
+	mon.SetDetectionOverlayTimeoutMs(0)
+	defer mon.pubsub.Close()
+
+	sub := mon.Subscribe(16)
+	defer sub.Unsubscribe()
+
+	liveChan := make(chan fastFrame, 16)
+	wg := &sync.WaitGroup{}
+	wg.Add(1)
+	go mon.publishLiveView(liveChan, wg)
+
+	makeFrame := func(w, h int) *videosource.ProcessedImage {
+		mat := gocv.NewMatWithSize(h, w, gocv.MatTypeCV8UC3)
+		return videosource.NewProcessedImage(*videosource.NewImage(mat))
+	}
+
+	// 1) Incomplete detection with timeout=0 -> must publish immediately (well under 100ms) unmarked
+	f1 := makeFrame(32, 32)
+	det1 := newPendingDetection()
+	start := time.Now()
+	liveChan <- fastFrame{img: f1, det: det1}
+
+	select {
+	case msg := <-sub.Ch:
+		elapsed := time.Since(start)
+		if elapsed > 150*time.Millisecond {
+			t.Fatalf("expected timeout=0 to publish immediately without waiting, took %v", elapsed)
+		}
+		if msg.Data.HasMotion() || msg.Data.HasObject() {
+			t.Fatalf("expected incomplete detection with timeout=0 to publish unmarked")
+		}
+		msg.Data.Cleanup()
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for immediate publish with timeout=0")
+	}
+
+	// 2) Already-completed detection with timeout=0 -> must still apply its boxes
+	f2 := makeFrame(34, 34)
+	det2 := newPendingDetection()
+	res2 := f2.Ref()
+	res2.Motions = []videosource.MotionInfo{{Rect: image.Rect(1, 2, 10, 20)}}
+	det2.complete(res2)
+	res2.Cleanup()
+	liveChan <- fastFrame{img: f2, det: det2}
+
+	select {
+	case msg := <-sub.Ch:
+		if len(msg.Data.Motions) != 1 {
+			t.Fatalf("expected already-completed detection to apply even with timeout=0, got %d motions", len(msg.Data.Motions))
+		}
+		msg.Data.Cleanup()
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for completed frame with timeout=0")
+	}
+
+	close(liveChan)
+	wg.Wait()
+}
+
 func TestMonitorDecoupledHighFpsWithSlowLiveSubscriber(t *testing.T) {
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		t.Skip("ffmpeg not found in PATH")

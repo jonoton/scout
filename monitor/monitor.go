@@ -288,10 +288,10 @@ func (m *Monitor) SetMaxDetectionFps(fps int) {
 	m.maxDetectionFps = fps
 }
 
-// SetDetectionOverlayTimeoutMs configures the maximum time live view waits for a frame's own detection result before publishing it unmarked.
+// SetDetectionOverlayTimeoutMs configures the maximum time live view waits for a frame's own detection result before publishing it unmarked (0 disables waiting).
 func (m *Monitor) SetDetectionOverlayTimeoutMs(ms int) {
 	if ms <= 0 {
-		m.detectionOverlayTimeout = time.Second
+		m.detectionOverlayTimeout = 0
 	} else {
 		m.detectionOverlayTimeout = time.Duration(ms) * time.Millisecond
 	}
@@ -815,9 +815,6 @@ func (m *Monitor) processDetectionResults(inChan <-chan videosource.ProcessedIma
 func (m *Monitor) publishLiveView(liveChan <-chan fastFrame, wg *sync.WaitGroup) {
 	defer wg.Done()
 	timeout := m.detectionOverlayTimeout
-	if timeout <= 0 {
-		timeout = time.Second
-	}
 	for {
 		select {
 		case <-m.cancel:
@@ -839,22 +836,24 @@ func (m *Monitor) publishLiveView(liveChan <-chan fastFrame, wg *sync.WaitGroup)
 				case <-lf.det.done:
 					lf.det.applyTo(lf.img)
 				default:
-					timer := time.NewTimer(timeout)
-					select {
-					case <-lf.det.done:
-						lf.det.applyTo(lf.img)
-					case <-timer.C:
-					case <-m.cancel:
-						timer.Stop()
-						lf.img.Cleanup()
-						for rem := range liveChan {
-							if rem.img != nil {
-								rem.img.Cleanup()
+					if timeout > 0 {
+						timer := time.NewTimer(timeout)
+						select {
+						case <-lf.det.done:
+							lf.det.applyTo(lf.img)
+						case <-timer.C:
+						case <-m.cancel:
+							timer.Stop()
+							lf.img.Cleanup()
+							for rem := range liveChan {
+								if rem.img != nil {
+									rem.img.Cleanup()
+								}
 							}
+							return
 						}
-						return
+						timer.Stop()
 					}
-					timer.Stop()
 				}
 			}
 			if err := pubsubmutex.Publish(&m.pubsub, pubsubmutex.Message[*videosource.ProcessedImage]{Topic: topicMonitorImages, Data: lf.img}); err != nil {

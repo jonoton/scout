@@ -39,10 +39,10 @@ Set with the `motion` field of a [camera config]({{ site.baseurl }}{% link confi
 | :--- | :--- | :--- | :--- |
 | `skip` | bool | `false` | Turn motion detection off. |
 | `scaleWidth` | int | `320` | Width (pixels) frames are scaled to before processing. Smaller is faster. |
-| `minPercentage` | int | `2` | Smallest motion area, as a percentage of the frame. |
+| `minPercentage` | float | `1` | Smallest motion area, as a percentage of the frame (decimals like `0.5` are supported). |
 | `maxPercentage` | int | `75` | Largest motion area, as a percentage of the frame. |
-| `thresholdPercent` | int | `40` | How different a pixel must be to count as changed. Higher is less sensitive. |
-| `noiseReduction` | int | `11` | Blur size used to ignore small pixel noise. Must be odd; even values are rounded up. |
+| `thresholdPercent` | int | `55` | How different a pixel must be to count as changed. Higher is less sensitive. When `detectShadows` is `true`, values below 50% are clamped above MOG2's shadow level so shadows aren't counted as motion. |
+| `noiseReduction` | int | `5` | Blur size used to ignore small pixel noise. Must be odd; even values are rounded up. |
 | `maxMotions` | int | `20` | Most motion areas in one frame. If a frame has more, all of its motion is ignored, as with `overloadPercent`. |
 | `overloadPercent` | int | `90` | If a single motion area covers this percentage of the frame or more (for example, when the camera switches to night mode), motion in that frame is ignored. |
 | `minMotionFrames` | int | `1` | Frames in a row an area must move before it counts. Raise this to ignore brief flickers. |
@@ -71,9 +71,9 @@ Set with the `tensor` field of a camera config, for example `tensor: tensor.yaml
 | `minConfidencePercentage` | int | `50` | Lowest model confidence (1 to 100) to accept a detection. |
 | `priorityList` | list | `person` at `50` | Which label wins when different objects overlap, with an optional confidence threshold each. See below. |
 | `minMotionFrames` | int | `1` | Frames in a row with motion before object detection runs. |
-| `minPercentage` | int | `2` | Smallest object, as a percentage of the frame. |
+| `minPercentage` | float | `1` | Smallest object, as a percentage of the frame (decimals like `0.5` are supported). |
 | `maxPercentage` | int | `50` | Largest object, as a percentage of the frame. |
-| `minOverlapPercentage` | int | `75` | How much of the object box must overlap a motion area. Objects that aren't moving are ignored. |
+| `minOverlapPercentage` | int | `60` | How much of the object box must overlap a motion area. Objects that aren't moving are ignored. |
 | `sameOverlapPercentage` | int | `85` | Overlap at which two boxes are treated as the same object. |
 | `scaleWidth` | int | `320` | Width (pixels) frames are scaled to before detection. |
 | `forceCpu` | bool | `false` | Use the CPU even when a CUDA GPU is available. |

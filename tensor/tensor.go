@@ -60,7 +60,7 @@ type Tensor struct {
 	scaleWidth              int
 	minConfidencePercentage int
 	minMotionFrames         int
-	minPercentage           int
+	minPercentage           float64
 	maxPercentage           int
 	minOverlapPercentage    int
 	sameOverlapPercentage   int
@@ -97,9 +97,9 @@ func NewTensor(name string) *Tensor {
 		scaleWidth:              320,
 		minConfidencePercentage: 50,
 		minMotionFrames:         1,
-		minPercentage:           2,
+		minPercentage:           1,
 		maxPercentage:           50,
-		minOverlapPercentage:    75,
+		minOverlapPercentage:    60,
 		sameOverlapPercentage:   85,
 		allowedList:             make([]string, 0),
 		priorityList:            []PriorityItem{{Description: "person", MinConfidencePercentage: 50}},
@@ -345,8 +345,9 @@ func (t *Tensor) Run(input <-chan videosource.ProcessedImage) <-chan videosource
 			tmpMat.ConvertTo(&tmpMat, matType)
 
 			minConfidence := float32(t.minConfidencePercentage) / float32(100)
-			minimumArea := cur.Original.Height() * cur.Original.Width() * t.minPercentage / 100
-			maximumArea := cur.Original.Height() * cur.Original.Width() * t.maxPercentage / 100
+			imageArea := float64(cur.Original.Height() * cur.Original.Width())
+			minimumArea := imageArea * t.minPercentage / 100.0
+			maximumArea := imageArea * float64(t.maxPercentage) / 100.0
 			// the results from the detector network,
 			// which produces an output blob with a shape 1x1xNx7
 			// where N is the number of detections, and each detection
@@ -379,7 +380,7 @@ func (t *Tensor) Run(input <-chan videosource.ProcessedImage) <-chan videosource
 					}
 					rect := image.Rect(left, top, right, bottom)
 					scaledRect := videosource.RectScale(cur.Original, rect, scaleRatio)
-					rectArea := scaledRect.Dx() * scaledRect.Dy()
+					rectArea := float64(scaledRect.Dx() * scaledRect.Dy())
 					if rectArea < minimumArea || rectArea > maximumArea {
 						continue
 					}

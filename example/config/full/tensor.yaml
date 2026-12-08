@@ -7,9 +7,9 @@ descFile: "coco.names"
 scaleWidth: 320
 minConfidencePercentage: 50
 minMotionFrames: 1
-minPercentage: 2
+minPercentage: 1
 maxPercentage: 50
-minOverlapPercentage: 75
+minOverlapPercentage: 60
 sameOverlapPercentage: 85
 allowedList:
     - person

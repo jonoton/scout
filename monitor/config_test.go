@@ -95,9 +95,19 @@ func TestHighFpsConfigParsingAndDefaults(t *testing.T) {
 	if monDef.PassthroughEnabled() {
 		t.Errorf("expected PassthroughEnabled default false")
 	}
-	if monDef.MaxDetectionFps != 0 || monDef.MaxDecodeFps != 0 || monDef.DetectionOverlayTimeoutMs != 0 {
-		t.Errorf("expected zero defaults for high-FPS fields, got det=%d dec=%d overlay=%d",
-			monDef.MaxDetectionFps, monDef.MaxDecodeFps, monDef.DetectionOverlayTimeoutMs)
+	if monDef.MaxDetectionFps != 0 || monDef.MaxDecodeFps != 0 || monDef.DetectionOverlayTimeoutMs != nil || monDef.DetectionOverlayTimeout() != 1000 {
+		t.Errorf("expected defaults det=0 dec=0 overlay=nil(1000), got det=%d dec=%d overlay=%v(%d)",
+			monDef.MaxDetectionFps, monDef.MaxDecodeFps, monDef.DetectionOverlayTimeoutMs, monDef.DetectionOverlayTimeout())
+	}
+
+	// Explicit detectionOverlayTimeoutMs: 0 disables live-view wait
+	monZeroOverlayPath := filepath.Join(tempDir, "mon_zero_overlay.yaml")
+	if err := os.WriteFile(monZeroOverlayPath, []byte("maxSourceFps: 30\nmaxOutputFps: 30\ndetectionOverlayTimeoutMs: 0\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	monZeroOverlay := NewConfig(monZeroOverlayPath)
+	if monZeroOverlay == nil || monZeroOverlay.DetectionOverlayTimeoutMs == nil || monZeroOverlay.DetectionOverlayTimeout() != 0 {
+		t.Errorf("expected explicit detectionOverlayTimeoutMs: 0 to return 0, got %+v", monZeroOverlay)
 	}
 
 	// Explicit high-FPS monitor config
@@ -117,7 +127,7 @@ passthrough: true
 	if monConf == nil {
 		t.Fatal("expected non-nil high-fps monitor config")
 	}
-	if monConf.MaxDetectionFps != 5 || monConf.MaxDecodeFps != 10 || monConf.DetectionOverlayTimeoutMs != 750 || !monConf.PassthroughEnabled() {
+	if monConf.MaxDetectionFps != 5 || monConf.MaxDecodeFps != 10 || monConf.DetectionOverlayTimeout() != 750 || !monConf.PassthroughEnabled() {
 		t.Errorf("unexpected high-fps monitor config: %+v", monConf)
 	}
 

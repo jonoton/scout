@@ -428,7 +428,7 @@ func (m *Manage) setupMonitor(name string, configPath string) (mon *monitor.Moni
 	mon.SetBufferSeconds(monConf.BufferSeconds)
 	mon.SetDelayBufferDuration(monConf.DelayBufferMilliSeconds)
 	mon.SetMaxDetectionFps(monConf.MaxDetectionFps)
-	mon.SetDetectionOverlayTimeoutMs(monConf.DetectionOverlayTimeoutMs)
+	mon.SetDetectionOverlayTimeoutMs(monConf.DetectionOverlayTimeout())
 	return mon
 }
 

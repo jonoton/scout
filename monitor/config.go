@@ -16,7 +16,7 @@ type Config struct {
 	MaxOutputFps               int    `yaml:"maxOutputFps,omitempty"`
 	MaxDetectionFps            int    `yaml:"maxDetectionFps,omitempty"`
 	MaxDecodeFps               int    `yaml:"maxDecodeFps,omitempty"`
-	DetectionOverlayTimeoutMs  int    `yaml:"detectionOverlayTimeoutMs,omitempty"`
+	DetectionOverlayTimeoutMs  *int   `yaml:"detectionOverlayTimeoutMs,omitempty"`
 	Quality                    int    `yaml:"quality,omitempty"`
 	Audio                      *bool  `yaml:"audio,omitempty"`
 	Passthrough                *bool  `yaml:"passthrough,omitempty"`
@@ -34,6 +34,18 @@ type Config struct {
 	AlertFilename              string `yaml:"alert,omitempty"`
 	RecordFilename             string `yaml:"record,omitempty"`
 	ContinuousFilename         string `yaml:"continuous,omitempty"`
+}
+
+// DetectionOverlayTimeout returns the configured live-view overlay wait timeout in milliseconds.
+// Defaults to 1000 when omitted; explicit 0 (or negative) disables waiting.
+func (c *Config) DetectionOverlayTimeout() int {
+	if c == nil || c.DetectionOverlayTimeoutMs == nil {
+		return 1000
+	}
+	if *c.DetectionOverlayTimeoutMs <= 0 {
+		return 0
+	}
+	return *c.DetectionOverlayTimeoutMs
 }
 
 // AudioEnabled reports whether audio capture is enabled (opt-in; defaults to false when omitted).
