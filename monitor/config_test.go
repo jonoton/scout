@@ -79,3 +79,90 @@ captureMaxFailureTolerance: 5
 		t.Errorf("expected CaptureMaxFailureTolerance to be 5, got %d", conf.CaptureMaxFailureTolerance)
 	}
 }
+
+func TestHighFpsConfigParsingAndDefaults(t *testing.T) {
+	tempDir := t.TempDir()
+
+	// Defaults when omitted
+	monDefaultPath := filepath.Join(tempDir, "mon_default.yaml")
+	if err := os.WriteFile(monDefaultPath, []byte("maxSourceFps: 30\nmaxOutputFps: 30\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	monDef := NewConfig(monDefaultPath)
+	if monDef == nil {
+		t.Fatal("expected non-nil default monitor config")
+	}
+	if monDef.PassthroughEnabled() {
+		t.Errorf("expected PassthroughEnabled default false")
+	}
+	if monDef.MaxDetectionFps != 0 || monDef.MaxDecodeFps != 0 || monDef.DetectionOverlayTimeoutMs != 0 {
+		t.Errorf("expected zero defaults for high-FPS fields, got det=%d dec=%d overlay=%d",
+			monDef.MaxDetectionFps, monDef.MaxDecodeFps, monDef.DetectionOverlayTimeoutMs)
+	}
+
+	// Explicit high-FPS monitor config
+	monPath := filepath.Join(tempDir, "mon_highfps.yaml")
+	monYAML := `
+maxSourceFps: 30
+maxOutputFps: 30
+maxDetectionFps: 5
+maxDecodeFps: 10
+detectionOverlayTimeoutMs: 750
+passthrough: true
+`
+	if err := os.WriteFile(monPath, []byte(monYAML), 0644); err != nil {
+		t.Fatal(err)
+	}
+	monConf := NewConfig(monPath)
+	if monConf == nil {
+		t.Fatal("expected non-nil high-fps monitor config")
+	}
+	if monConf.MaxDetectionFps != 5 || monConf.MaxDecodeFps != 10 || monConf.DetectionOverlayTimeoutMs != 750 || !monConf.PassthroughEnabled() {
+		t.Errorf("unexpected high-fps monitor config: %+v", monConf)
+	}
+
+	// RecordConfig defaults & explicit values
+	recDef := &RecordConfig{}
+	if recDef.PassthroughEnabled() || recDef.HardwareEncodeEnabled() || recDef.AsyncPortableEnabled() {
+		t.Errorf("expected RecordConfig high-fps options to default to false")
+	}
+	recPath := filepath.Join(tempDir, "record.yaml")
+	recYAML := `
+recordObjects: true
+maxPreSec: 4
+timeoutSec: 10
+maxSec: 60
+passthrough: true
+hardwareEncode: true
+asyncPortable: true
+`
+	if err := os.WriteFile(recPath, []byte(recYAML), 0644); err != nil {
+		t.Fatal(err)
+	}
+	recConf := NewRecordConfig(recPath)
+	if recConf == nil || !recConf.PassthroughEnabled() || !recConf.HardwareEncodeEnabled() || !recConf.AsyncPortableEnabled() {
+		t.Errorf("expected all RecordConfig high-fps flags true, got %+v", recConf)
+	}
+
+	// ContinuousConfig defaults & explicit values
+	contDef := &ContinuousConfig{}
+	if contDef.PassthroughEnabled() || contDef.HardwareEncodeEnabled() || contDef.AsyncPortableEnabled() {
+		t.Errorf("expected ContinuousConfig high-fps options to default to false")
+	}
+	contPath := filepath.Join(tempDir, "continuous.yaml")
+	contYAML := `
+timeoutSec: 10
+maxSec: 60
+passthrough: true
+hardwareEncode: true
+asyncPortable: true
+`
+	if err := os.WriteFile(contPath, []byte(contYAML), 0644); err != nil {
+		t.Fatal(err)
+	}
+	contConf := NewContinuousConfig(contPath)
+	if contConf == nil || !contConf.PassthroughEnabled() || !contConf.HardwareEncodeEnabled() || !contConf.AsyncPortableEnabled() {
+		t.Errorf("expected all ContinuousConfig high-fps flags true, got %+v", contConf)
+	}
+}
+

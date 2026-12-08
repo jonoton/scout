@@ -14,8 +14,12 @@ type Config struct {
 	URL                        string `yaml:"url,omitempty"`
 	MaxSourceFps               int    `yaml:"maxSourceFps,omitempty"`
 	MaxOutputFps               int    `yaml:"maxOutputFps,omitempty"`
+	MaxDetectionFps            int    `yaml:"maxDetectionFps,omitempty"`
+	MaxDecodeFps               int    `yaml:"maxDecodeFps,omitempty"`
+	DetectionOverlayTimeoutMs  int    `yaml:"detectionOverlayTimeoutMs,omitempty"`
 	Quality                    int    `yaml:"quality,omitempty"`
 	Audio                      *bool  `yaml:"audio,omitempty"`
+	Passthrough                *bool  `yaml:"passthrough,omitempty"`
 	CaptureTimeoutMilliSeconds int    `yaml:"captureTimeoutMilliSeconds,omitempty"`
 	CaptureOptions             string `yaml:"captureOptions,omitempty"`
 	CaptureMaxFailureTolerance int    `yaml:"captureMaxFailureTolerance,omitempty"`
@@ -38,6 +42,14 @@ func (c *Config) AudioEnabled() bool {
 		return false
 	}
 	return *c.Audio
+}
+
+// PassthroughEnabled reports whether compressed video packet passthrough capture is enabled (opt-in; defaults to false when omitted).
+func (c *Config) PassthroughEnabled() bool {
+	if c == nil || c.Passthrough == nil {
+		return false
+	}
+	return *c.Passthrough
 }
 
 // NewConfig creates a new Config
@@ -74,6 +86,9 @@ type RecordConfig struct {
 	BufferSeconds    int    `yaml:"bufferSeconds,omitempty"`
 	PortableOnly     bool   `yaml:"portableOnly,omitempty"`
 	Audio            *bool  `yaml:"audio,omitempty"`
+	Passthrough      *bool  `yaml:"passthrough,omitempty"`
+	HardwareEncode   *bool  `yaml:"hardwareEncode,omitempty"`
+	AsyncPortable    *bool  `yaml:"asyncPortable,omitempty"`
 }
 
 // AudioEnabled reports whether recording audio is enabled (opt-in; defaults to false when omitted).
@@ -82,6 +97,30 @@ func (c *RecordConfig) AudioEnabled() bool {
 		return false
 	}
 	return *c.Audio
+}
+
+// PassthroughEnabled reports whether compressed packet stream-copy recording is enabled (opt-in; defaults to false when omitted).
+func (c *RecordConfig) PassthroughEnabled() bool {
+	if c == nil || c.Passthrough == nil {
+		return false
+	}
+	return *c.Passthrough
+}
+
+// HardwareEncodeEnabled reports whether hardware video encoder probing is enabled (opt-in; defaults to false when omitted).
+func (c *RecordConfig) HardwareEncodeEnabled() bool {
+	if c == nil || c.HardwareEncode == nil {
+		return false
+	}
+	return *c.HardwareEncode
+}
+
+// AsyncPortableEnabled reports whether Portable copies are generated asynchronously after Full clip close (opt-in; defaults to false when omitted).
+func (c *RecordConfig) AsyncPortableEnabled() bool {
+	if c == nil || c.AsyncPortable == nil {
+		return false
+	}
+	return *c.AsyncPortable
 }
 
 // NewRecordConfig creates a new RecordConfig
@@ -111,6 +150,9 @@ type ContinuousConfig struct {
 	BufferSeconds    int    `yaml:"bufferSeconds,omitempty"`
 	PortableOnly     bool   `yaml:"portableOnly,omitempty"`
 	Audio            *bool  `yaml:"audio,omitempty"`
+	Passthrough      *bool  `yaml:"passthrough,omitempty"`
+	HardwareEncode   *bool  `yaml:"hardwareEncode,omitempty"`
+	AsyncPortable    *bool  `yaml:"asyncPortable,omitempty"`
 }
 
 // AudioEnabled reports whether continuous recording audio is enabled (opt-in; defaults to false when omitted).
@@ -119,6 +161,30 @@ func (c *ContinuousConfig) AudioEnabled() bool {
 		return false
 	}
 	return *c.Audio
+}
+
+// PassthroughEnabled reports whether compressed packet stream-copy continuous recording is enabled (opt-in; defaults to false when omitted).
+func (c *ContinuousConfig) PassthroughEnabled() bool {
+	if c == nil || c.Passthrough == nil {
+		return false
+	}
+	return *c.Passthrough
+}
+
+// HardwareEncodeEnabled reports whether hardware video encoder probing is enabled (opt-in; defaults to false when omitted).
+func (c *ContinuousConfig) HardwareEncodeEnabled() bool {
+	if c == nil || c.HardwareEncode == nil {
+		return false
+	}
+	return *c.HardwareEncode
+}
+
+// AsyncPortableEnabled reports whether Portable copies are generated asynchronously after Full clip close (opt-in; defaults to false when omitted).
+func (c *ContinuousConfig) AsyncPortableEnabled() bool {
+	if c == nil || c.AsyncPortable == nil {
+		return false
+	}
+	return *c.AsyncPortable
 }
 
 // NewContinuousConfig creates a new ContinuousConfig

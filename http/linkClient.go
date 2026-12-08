@@ -125,10 +125,12 @@ func (l *linkClient) getMonList(numRetries int) []string {
 }
 
 type monInfoResp struct {
-	Name         string
-	ReaderInFps  int
-	ReaderOutFps int
-	HasAudio     bool
+	Name           string
+	ReaderInFps    int
+	ReaderOutFps   int
+	HasAudio       bool
+	DetectionFps   int `json:",omitempty"`
+	DetectionDrops int `json:",omitempty"` // dropped detection frames per second
 }
 
 func (l *linkClient) getMonInfo(name string, numRetries int) (found bool, result monInfoResp) {

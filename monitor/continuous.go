@@ -47,19 +47,32 @@ func NewContinuous(name string, saveDirectory string, continuousConf *Continuous
 		fileType = continuousConf.FileType
 	}
 	saveFull := !continuousConf.PortableOnly
+	bufferSize := continuousConf.BufferSeconds * outFps
+	if minBuf := outFps * 2; bufferSize < minBuf {
+		bufferSize = minBuf
+	}
+	if bufferSize < 32 {
+		bufferSize = 32
+	}
+	writer := videosource.NewVideoWriter(name, continuousDir, codec, fileType, continuousConf.BufferSeconds, 0,
+		continuousConf.TimeoutSec, continuousConf.MaxSec, outFps, true, true, saveFull, videosource.ActivityImage)
+	if writer != nil {
+		writer.SetPassthrough(continuousConf.PassthroughEnabled())
+		writer.SetHardwareEncode(continuousConf.HardwareEncodeEnabled())
+		writer.SetAsyncPortable(continuousConf.AsyncPortableEnabled())
+	}
 	c := &Continuous{
 		name:           name,
 		saveDirectory:  continuousDir,
 		ContinuousConf: continuousConf,
-		writer: videosource.NewVideoWriter(name, continuousDir, codec, fileType, continuousConf.BufferSeconds, 0,
-			continuousConf.TimeoutSec, continuousConf.MaxSec, outFps, true, true, saveFull, videosource.ActivityImage),
-		pubsub:     *pubsubmutex.NewPubSub(),
-		bufferSize: continuousConf.BufferSeconds * outFps,
-		done:       make(chan bool),
-		cancel:     make(chan bool),
-		hourTick:   time.NewTicker(time.Hour),
+		writer:         writer,
+		pubsub:         *pubsubmutex.NewPubSub(),
+		bufferSize:     bufferSize,
+		done:           make(chan bool),
+		cancel:         make(chan bool),
+		hourTick:       time.NewTicker(time.Hour),
 	}
-	pubsubmutex.RegisterTopic[*videosource.ProcessedImage](&c.pubsub, topicContinuousImages)
+	pubsubmutex.RegisterTopic[*videosource.ProcessedImage](&c.pubsub, topicContinuousImages, pubsubmutex.TopicConfig{AllowDropping: true})
 
 	return c
 }
@@ -71,10 +84,10 @@ func (c *Continuous) Wait() {
 
 // Start the processes
 func (c *Continuous) Start() {
+	c.writer.Start()
+	imageSub, _ := pubsubmutex.Subscribe[*videosource.ProcessedImage](&c.pubsub,
+		topicContinuousImages, c.pubsub.GetUniqueSubscriberID(), c.bufferSize)
 	go func() {
-		c.writer.Start()
-		imageSub, _ := pubsubmutex.Subscribe[*videosource.ProcessedImage](&c.pubsub,
-			topicContinuousImages, c.pubsub.GetUniqueSubscriberID(), c.bufferSize)
 		processed := false
 	Loop:
 		for {
@@ -152,6 +165,36 @@ func (c *Continuous) deleteWhenFull() {
 	}
 }
 
+// Trigger initiates or extends continuous recording (non-blocking)
+func (c *Continuous) Trigger() {
+	if c == nil || c.writer == nil {
+		return
+	}
+	c.writer.Trigger()
+}
+
+// PassthroughEnabled reports whether compressed video packet passthrough is enabled on continuous recording
+func (c *Continuous) PassthroughEnabled() bool {
+	return c != nil && c.ContinuousConf != nil && c.ContinuousConf.PassthroughEnabled()
+}
+
+// SetVideoStreamParams supplies compressed video stream parameters when passthrough is enabled
+func (c *Continuous) SetVideoStreamParams(params videosource.VideoStreamParams) {
+	if c == nil || c.writer == nil || !c.ContinuousConf.PassthroughEnabled() {
+		return
+	}
+	c.writer.SetVideoStreamParams(params)
+}
+
+// SendVideoPacket forwards a compressed video packet to the VideoWriter when passthrough is enabled
+func (c *Continuous) SendVideoPacket(pkt videosource.VideoPacket) {
+	if c == nil || c.writer == nil || !c.ContinuousConf.PassthroughEnabled() {
+		return
+	}
+	c.writer.Trigger()
+	c.writer.SendVideoPacket(pkt)
+}
+
 // SetAudioFormat sets the audio format on the underlying VideoWriter when audio recording is enabled
 func (c *Continuous) SetAudioFormat(format videosource.AudioFormat) {
 	if c == nil || c.writer == nil || !c.ContinuousConf.AudioEnabled() {
@@ -170,8 +213,18 @@ func (c *Continuous) SendAudio(chunk videosource.AudioChunk) {
 
 // Send a processed image to buffer
 func (c *Continuous) Send(img *videosource.ProcessedImage) {
-	pubsubmutex.Publish(&c.pubsub,
-		pubsubmutex.Message[*videosource.ProcessedImage]{Topic: topicContinuousImages, Data: img})
+	if err := pubsubmutex.Publish(&c.pubsub,
+		pubsubmutex.Message[*videosource.ProcessedImage]{Topic: topicContinuousImages, Data: img}); err != nil && img != nil {
+		img.Cleanup()
+	}
+}
+
+// CancelPortableTranscodes aborts any active async portable transcode and skips queued jobs
+func (c *Continuous) CancelPortableTranscodes() {
+	if c == nil || c.writer == nil {
+		return
+	}
+	c.writer.CancelPortableTranscodes()
 }
 
 // Close notified by caller that input stream is done/closed

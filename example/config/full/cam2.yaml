@@ -3,8 +3,12 @@
 url: "rtsp://USER:PASS@IP:PORT/SUB_URL"
 maxSourceFps: 8
 maxOutputFps: 2
+# maxDetectionFps: 5
+# maxDecodeFps: 0
+# detectionOverlayTimeoutMs: 1000
 quality: 100
 audio: true
+# passthrough: true
 staleTimeout: 20
 staleMaxRetry: 10
 bufferSeconds: 4

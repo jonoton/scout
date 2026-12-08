@@ -541,6 +541,13 @@ const docTemplate = `{
         "http.monInfoResp": {
             "type": "object",
             "properties": {
+                "DetectionDrops": {
+                    "description": "dropped detection frames per second",
+                    "type": "integer"
+                },
+                "DetectionFps": {
+                    "type": "integer"
+                },
                 "HasAudio": {
                     "type": "boolean"
                 },

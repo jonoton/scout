@@ -47,19 +47,32 @@ func NewRecord(name string, saveDirectory string, recordConf *RecordConfig, outF
 		fileType = recordConf.FileType
 	}
 	saveFull := !recordConf.PortableOnly
+	bufferSize := recordConf.BufferSeconds * outFps
+	if minBuf := outFps * 2; bufferSize < minBuf {
+		bufferSize = minBuf
+	}
+	if bufferSize < 32 {
+		bufferSize = 32
+	}
+	writer := videosource.NewVideoWriter(name, recordDir, codec, fileType, recordConf.BufferSeconds, recordConf.MaxPreSec,
+		recordConf.TimeoutSec, recordConf.MaxSec, outFps, true, true, saveFull, videosource.ActivityObject)
+	if writer != nil {
+		writer.SetPassthrough(recordConf.PassthroughEnabled())
+		writer.SetHardwareEncode(recordConf.HardwareEncodeEnabled())
+		writer.SetAsyncPortable(recordConf.AsyncPortableEnabled())
+	}
 	r := &Record{
 		name:          name,
 		saveDirectory: recordDir,
 		RecordConf:    recordConf,
-		writer: videosource.NewVideoWriter(name, recordDir, codec, fileType, recordConf.BufferSeconds, recordConf.MaxPreSec,
-			recordConf.TimeoutSec, recordConf.MaxSec, outFps, true, true, saveFull, videosource.ActivityObject),
-		pubsub:     *pubsubmutex.NewPubSub(),
-		bufferSize: recordConf.BufferSeconds * outFps,
-		done:       make(chan bool),
-		cancel:     make(chan bool),
-		hourTick:   time.NewTicker(time.Hour),
+		writer:        writer,
+		pubsub:        *pubsubmutex.NewPubSub(),
+		bufferSize:    bufferSize,
+		done:          make(chan bool),
+		cancel:        make(chan bool),
+		hourTick:      time.NewTicker(time.Hour),
 	}
-	pubsubmutex.RegisterTopic[*videosource.ProcessedImage](&r.pubsub, topicRecordImages)
+	pubsubmutex.RegisterTopic[*videosource.ProcessedImage](&r.pubsub, topicRecordImages, pubsubmutex.TopicConfig{AllowDropping: true})
 
 	return r
 }
@@ -71,10 +84,10 @@ func (r *Record) Wait() {
 
 // Start the processes
 func (r *Record) Start() {
+	r.writer.Start()
+	imageSub, _ := pubsubmutex.Subscribe[*videosource.ProcessedImage](&r.pubsub,
+		topicRecordImages, r.pubsub.GetUniqueSubscriberID(), r.bufferSize)
 	go func() {
-		r.writer.Start()
-		imageSub, _ := pubsubmutex.Subscribe[*videosource.ProcessedImage](&r.pubsub,
-			topicRecordImages, r.pubsub.GetUniqueSubscriberID(), r.bufferSize)
 		processed := false
 	Loop:
 		for {
@@ -96,7 +109,23 @@ func (r *Record) Start() {
 				processed = true
 				r.process(*img)
 			case <-r.cancel:
-				break Loop
+				for {
+					select {
+					case msg, ok := <-imageSub.Ch:
+						if !ok {
+							if msg.Data != nil {
+								msg.Data.Cleanup()
+							}
+							break Loop
+						}
+						if msg.Data != nil {
+							processed = true
+							r.process(*msg.Data)
+						}
+					default:
+						break Loop
+					}
+				}
 			}
 		}
 		imageSub.Unsubscribe()
@@ -154,6 +183,35 @@ func (r *Record) deleteWhenFull() {
 	}
 }
 
+// Trigger initiates or extends event recording (non-blocking)
+func (r *Record) Trigger() {
+	if r == nil || r.writer == nil {
+		return
+	}
+	r.writer.Trigger()
+}
+
+// PassthroughEnabled reports whether compressed video packet passthrough is enabled on this recorder
+func (r *Record) PassthroughEnabled() bool {
+	return r != nil && r.RecordConf != nil && r.RecordConf.PassthroughEnabled()
+}
+
+// SetVideoStreamParams supplies compressed video stream parameters when passthrough is enabled
+func (r *Record) SetVideoStreamParams(params videosource.VideoStreamParams) {
+	if r == nil || r.writer == nil || !r.RecordConf.PassthroughEnabled() {
+		return
+	}
+	r.writer.SetVideoStreamParams(params)
+}
+
+// SendVideoPacket forwards a compressed video packet to the VideoWriter when passthrough is enabled
+func (r *Record) SendVideoPacket(pkt videosource.VideoPacket) {
+	if r == nil || r.writer == nil || !r.RecordConf.PassthroughEnabled() {
+		return
+	}
+	r.writer.SendVideoPacket(pkt)
+}
+
 // SetAudioFormat sets the audio format on the underlying VideoWriter when audio recording is enabled
 func (r *Record) SetAudioFormat(format videosource.AudioFormat) {
 	if r == nil || r.writer == nil || !r.RecordConf.AudioEnabled() {
@@ -172,8 +230,18 @@ func (r *Record) SendAudio(chunk videosource.AudioChunk) {
 
 // Send a processed image to buffer
 func (r *Record) Send(img *videosource.ProcessedImage) {
-	pubsubmutex.Publish(&r.pubsub,
-		pubsubmutex.Message[*videosource.ProcessedImage]{Topic: topicRecordImages, Data: img})
+	if err := pubsubmutex.Publish(&r.pubsub,
+		pubsubmutex.Message[*videosource.ProcessedImage]{Topic: topicRecordImages, Data: img}); err != nil && img != nil {
+		img.Cleanup()
+	}
+}
+
+// CancelPortableTranscodes aborts any active async portable transcode and skips queued jobs
+func (r *Record) CancelPortableTranscodes() {
+	if r == nil || r.writer == nil {
+		return
+	}
+	r.writer.CancelPortableTranscodes()
 }
 
 // Close notified by caller that input stream is done/closed

@@ -40,6 +40,9 @@ Records a clip whenever [object detection]({{ site.baseurl }}{% link config/DETE
 | `fileType` | string | No | `mp4` | File extension. |
 | `bufferSeconds` | int | No | `0` | Seconds of frames to buffer before the recorder, to absorb short CPU spikes. |
 | `audio` | bool | No | `false` | Set to `true` to include synchronized AAC audio in recorded clips when the camera provides an audio track (requires `audio: true` in the monitor config). |
+| `passthrough` | bool | No | `false` | Set to `true` to remux compressed H.264/HEVC packets directly from the camera without re-encoding (zero video encode CPU; automatically falls back to encoding if the source codec/container is incompatible). With `portableOnly: true`, the stream-copied clip is saved directly as `_Portable`. |
+| `hardwareEncode` | bool | No | `false` | Set to `true` to probe hardware encoders (NVENC, VideoToolbox, QuickSync) before falling back to software encoding. |
+| `asyncPortable` | bool | No | `false` | When `portableOnly: false`, set to `true` to generate the `_Portable` copy asynchronously after the `_Full` clip closes instead of running two live encoders simultaneously. |
 
 ```yaml
 recordObjects: true
@@ -65,6 +68,9 @@ Records around the clock in back-to-back segments.
 | `fileType` | string | No | `mp4` | File extension. |
 | `bufferSeconds` | int | No | `0` | Seconds of frames to buffer before the recorder. |
 | `audio` | bool | No | `false` | Set to `true` to include synchronized AAC audio in continuous segments when the camera provides an audio track (requires `audio: true` in the monitor config). |
+| `passthrough` | bool | No | `false` | Set to `true` to remux compressed H.264/HEVC packets directly without re-encoding, rotating segments cleanly on keyframes. With `portableOnly: true`, writes directly as `_Portable`. |
+| `hardwareEncode` | bool | No | `false` | Set to `true` to probe hardware encoders (NVENC, VideoToolbox, QuickSync) with automatic software fallback. |
+| `asyncPortable` | bool | No | `false` | When `portableOnly: false`, set to `true` to generate `_Portable` copies asynchronously after each `_Full` segment closes. |
 
 ```yaml
 maxSec: 300
@@ -75,7 +81,7 @@ portableOnly: true
 ```
 
 {: .tip }
-Continuous recording uses far more disk than event recording. Size `deleteAfterGB` to your disk, and remember the limit applies per camera.
+Continuous recording uses far more disk than event recording. Size `deleteAfterGB` to your disk, and remember the limit applies per camera. For high-FPS multi-camera setups with minimal CPU, RAM, and disk, pair `passthrough: true` with `portableOnly: true` (writes a single stream-copied `_Portable` file with zero video re-encoding; disk usage then matches your camera's own bitrate/codec—H.265 or VBR H.264 with a 1–2 s keyframe interval works best). See [How the FPS settings work together]({{ site.baseurl }}{% link config/MONITOR.md %}#how-the-fps-settings-work-together) for tuning `maxDecodeFps`, `maxOutputFps`, and `maxDetectionFps`.
 
 ## Alerts
 

@@ -33,12 +33,18 @@ const topicCurrentMonitorNames = "topic-current-monitor-names"
 const topicGetMonitorFrameStats = "topic-get-monitor-frame-stats"
 const topicCurrentMonitorFrameStats = "topic-current-monitor-frame-stats"
 const topicGetMonitorHasAudio = "topic-get-monitor-has-audio"
+const topicGetMonitorDetectionStats = "topic-get-monitor-detection-stats"
 const topicGetMonitorAlertTimes = "topic-get-monitor-alert-times"
 const topicCurrentMonitorAlertTimes = "topic-current-monitor-alert-times"
 
 type monitorHasAudioReq struct {
 	monitorName string
 	respCh      chan bool
+}
+
+type monitorDetectionStatsReq struct {
+	monitorName string
+	respCh      chan *videosource.FrameStats
 }
 
 type subscribeAudioReq struct {
@@ -111,6 +117,7 @@ func NewManage() *Manage {
 	pubsubmutex.RegisterTopic[string](&m.pubsub, topicGetMonitorFrameStats)
 	pubsubmutex.RegisterTopic[*videosource.FrameStatsCombo](&m.pubsub, topicCurrentMonitorFrameStats)
 	pubsubmutex.RegisterTopic[monitorHasAudioReq](&m.pubsub, topicGetMonitorHasAudio)
+	pubsubmutex.RegisterTopic[monitorDetectionStatsReq](&m.pubsub, topicGetMonitorDetectionStats)
 	pubsubmutex.RegisterTopic[any](&m.pubsub, topicGetMonitorAlertTimes)
 	pubsubmutex.RegisterTopic[map[string]monitor.AlertTimes](&m.pubsub, topicCurrentMonitorAlertTimes)
 
@@ -205,6 +212,44 @@ func (m *Manage) handleMonitorHasAudio(req monitorHasAudioReq) {
 	}
 	select {
 	case req.respCh <- hasAudio:
+	default:
+	}
+}
+
+// GetMonitorDetectionStats returns the async detection lane stats for the named monitor
+func (m *Manage) GetMonitorDetectionStats(monitorName string, timeoutMs int) *videosource.FrameStats {
+	if timeoutMs <= 0 {
+		timeoutMs = 1000
+	}
+	req := monitorDetectionStatsReq{
+		monitorName: monitorName,
+		respCh:      make(chan *videosource.FrameStats, 1),
+	}
+	if err := pubsubmutex.Publish(&m.pubsub, pubsubmutex.Message[monitorDetectionStatsReq]{
+		Topic: topicGetMonitorDetectionStats,
+		Data:  req,
+	}); err != nil {
+		return nil
+	}
+	timer := time.NewTimer(time.Duration(timeoutMs) * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case stats := <-req.respCh:
+		return stats
+	case <-timer.C:
+		return nil
+	case <-m.done:
+		return nil
+	}
+}
+
+func (m *Manage) handleMonitorDetectionStats(req monitorDetectionStatsReq) {
+	var stats *videosource.FrameStats
+	if mon, found := m.mons[req.monitorName]; found {
+		stats = mon.GetDetectionStats()
+	}
+	select {
+	case req.respCh <- stats:
 	default:
 	}
 }
@@ -304,11 +349,14 @@ func (m *Manage) setupMonitor(name string, configPath string) (mon *monitor.Moni
 	videoReader.SetQuality(monConf.Quality)
 	mon = monitor.NewMonitor(name, videoReader)
 	mon.ConfigPaths = append(mon.ConfigPaths, monConfigPath)
+	passthroughEnabled := monConf.PassthroughEnabled()
 	if monConf.RecordFilename != "" {
 		recordConfigPath := resolvePath(monConf.RecordFilename)
 		recordConf := monitor.NewRecordConfig(recordConfigPath)
 		if recordConf == nil {
 			log.Warnf("Optional config file %s not found.", recordConfigPath)
+		} else if recordConf.PassthroughEnabled() {
+			passthroughEnabled = true
 		}
 		mon.SetRecord(m.manageConf.Data, recordConf)
 		mon.ConfigPaths = append(mon.ConfigPaths, recordConfigPath)
@@ -318,9 +366,17 @@ func (m *Manage) setupMonitor(name string, configPath string) (mon *monitor.Moni
 		continuousConf := monitor.NewContinuousConfig(continuousConfigPath)
 		if continuousConf == nil {
 			log.Warnf("Optional config file %s not found.", continuousConfigPath)
+		} else if continuousConf.PassthroughEnabled() {
+			passthroughEnabled = true
 		}
 		mon.SetContinuous(m.manageConf.Data, continuousConf)
 		mon.ConfigPaths = append(mon.ConfigPaths, continuousConfigPath)
+	}
+	if passthroughEnabled {
+		videoReader.SetPacketPassthroughEnabled(true)
+	}
+	if monConf.MaxDecodeFps > 0 {
+		videoReader.SetMaxDecodeFps(monConf.MaxDecodeFps)
 	}
 	if monConf.AlertFilename != "" {
 		alertPath := resolvePath(monConf.AlertFilename)
@@ -371,6 +427,8 @@ func (m *Manage) setupMonitor(name string, configPath string) (mon *monitor.Moni
 	mon.SetStaleConfig(monConf.StaleTimeout, monConf.StaleMaxRetry)
 	mon.SetBufferSeconds(monConf.BufferSeconds)
 	mon.SetDelayBufferDuration(monConf.DelayBufferMilliSeconds)
+	mon.SetMaxDetectionFps(monConf.MaxDetectionFps)
+	mon.SetDetectionOverlayTimeoutMs(monConf.DetectionOverlayTimeoutMs)
 	return mon
 }
 
@@ -508,6 +566,8 @@ func (m *Manage) run() {
 		defer getMonFrameStatsSub.Unsubscribe()
 		getMonHasAudioSub, _ := pubsubmutex.Subscribe[monitorHasAudioReq](&m.pubsub, topicGetMonitorHasAudio, m.pubsub.GetUniqueSubscriberID(), 32)
 		defer getMonHasAudioSub.Unsubscribe()
+		getMonDetStatsSub, _ := pubsubmutex.Subscribe[monitorDetectionStatsReq](&m.pubsub, topicGetMonitorDetectionStats, m.pubsub.GetUniqueSubscriberID(), 32)
+		defer getMonDetStatsSub.Unsubscribe()
 		getMonAlertTimesSub, _ := pubsubmutex.Subscribe[any](&m.pubsub, topicGetMonitorAlertTimes, m.pubsub.GetUniqueSubscriberID(), 10)
 		defer getMonAlertTimesSub.Unsubscribe()
 
@@ -568,6 +628,11 @@ func (m *Manage) run() {
 					continue
 				}
 				m.handleMonitorHasAudio(msg.Data)
+			case msg, ok := <-getMonDetStatsSub.Ch:
+				if !ok {
+					continue
+				}
+				m.handleMonitorDetectionStats(msg.Data)
 			case _, ok := <-getMonAlertTimesSub.Ch:
 				if !ok {
 					continue

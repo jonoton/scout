@@ -10,6 +10,7 @@ import (
 
 	"github.com/jonoton/go-delaybuffer"
 	"github.com/jonoton/go-pubsubmutex"
+	"github.com/jonoton/go-sharedmat"
 	"github.com/jonoton/go-videosource"
 	"github.com/jonoton/scout/face"
 	"github.com/jonoton/scout/motion"
@@ -30,34 +31,196 @@ func (d delayedAudioChunk) CreatedTime() time.Time {
 	return d.chunk.CreatedTime
 }
 
+// pendingDetection carries the exact detection result for a single frame from the
+// async detection lane back to live view without ever stamping one frame's boxes onto another.
+type pendingDetection struct {
+	done    chan struct{}
+	once    sync.Once
+	motions []videosource.MotionInfo
+	objects []videosource.ObjectInfo
+	faces   []videosource.FaceInfo
+}
+
+func newPendingDetection() *pendingDetection {
+	return &pendingDetection{
+		done: make(chan struct{}),
+	}
+}
+
+func (p *pendingDetection) complete(cur *videosource.ProcessedImage) {
+	if p == nil {
+		return
+	}
+	p.once.Do(func() {
+		if cur != nil {
+			if len(cur.Motions) > 0 {
+				p.motions = make([]videosource.MotionInfo, len(cur.Motions))
+				copy(p.motions, cur.Motions)
+			}
+			if len(cur.Objects) > 0 {
+				p.objects = make([]videosource.ObjectInfo, len(cur.Objects))
+				copy(p.objects, cur.Objects)
+			}
+			if len(cur.Faces) > 0 {
+				p.faces = make([]videosource.FaceInfo, len(cur.Faces))
+				copy(p.faces, cur.Faces)
+			}
+		}
+		close(p.done)
+	})
+}
+
+func (p *pendingDetection) applyTo(dst *videosource.ProcessedImage) {
+	if p == nil || dst == nil {
+		return
+	}
+	if len(p.motions) > 0 {
+		dst.Motions = make([]videosource.MotionInfo, len(p.motions))
+		copy(dst.Motions, p.motions)
+	}
+	if len(p.objects) > 0 {
+		dst.Objects = make([]videosource.ObjectInfo, len(p.objects))
+		copy(dst.Objects, p.objects)
+	}
+	if len(p.faces) > 0 {
+		dst.Faces = make([]videosource.FaceInfo, len(p.faces))
+		copy(dst.Faces, p.faces)
+	}
+}
+
+type fastFrame struct {
+	img *videosource.ProcessedImage
+	det *pendingDetection
+}
+
+func (f fastFrame) CreatedTime() time.Time {
+	if f.img == nil {
+		return time.Time{}
+	}
+	return f.img.CreatedTime()
+}
+
+type inFlightDetection struct {
+	mat *sharedmat.SharedMat
+	det *pendingDetection
+}
+
+// detectionSlot is a non-blocking, drop-oldest single-frame handoff slot.
+// Offering a new frame overwrites and cleans up any unconsumed older frame so the fast path never stalls.
+type detectionSlot struct {
+	mu     sync.Mutex
+	cond   *sync.Cond
+	img    *videosource.Image
+	det    *pendingDetection
+	closed bool
+}
+
+func newDetectionSlot() *detectionSlot {
+	s := &detectionSlot{}
+	s.cond = sync.NewCond(&s.mu)
+	return s
+}
+
+func (s *detectionSlot) Offer(img *videosource.Image, det *pendingDetection) (dropped bool) {
+	if img == nil {
+		det.complete(nil)
+		return false
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		img.Cleanup()
+		det.complete(nil)
+		return false
+	}
+	if s.img != nil {
+		s.img.Cleanup()
+		s.det.complete(nil)
+		dropped = true
+	}
+	s.img = img
+	s.det = det
+	s.cond.Signal()
+	s.mu.Unlock()
+	return dropped
+}
+
+func (s *detectionSlot) Take() (*videosource.Image, *pendingDetection, bool) {
+	s.mu.Lock()
+	for s.img == nil && !s.closed {
+		s.cond.Wait()
+	}
+	if s.img != nil {
+		img := s.img
+		det := s.det
+		s.img = nil
+		s.det = nil
+		s.mu.Unlock()
+		return img, det, true
+	}
+	s.mu.Unlock()
+	return nil, nil, false
+}
+
+// Close marks the slot closed after natural EOF while allowing Take() to consume any final queued frame.
+func (s *detectionSlot) Close() {
+	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+		s.cond.Broadcast()
+	}
+	s.mu.Unlock()
+}
+
+// Cancel marks the slot closed and discards any unconsumed queued frame immediately (used on Monitor.Stop).
+func (s *detectionSlot) Cancel() {
+	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+	}
+	if s.img != nil {
+		s.img.Cleanup()
+		s.det.complete(nil)
+		s.img = nil
+		s.det = nil
+	}
+	s.cond.Broadcast()
+	s.mu.Unlock()
+}
+
 // Monitor contains the video source
 type Monitor struct {
-	Name                string
-	bufferSize          int
-	bufferSec           int
-	delayBufferDuration time.Duration
-	ConfigPaths         []string
-	reader              *videosource.VideoReader
-	record              *Record
-	continuous          *Continuous
-	notifier            *notify.Notify
-	notifyRxConf        *notify.RxConfig
-	staleTimeout        int
-	StaleRetry          int
-	StaleMaxRetry       int
-	IsStale             bool
-	frameStatsCombo     videosource.FrameStatsCombo
-	motion              *motion.Motion
-	tensor              *tensor.Tensor
-	face                *face.Face
-	alert               *Alert
-	pubsub              pubsubmutex.PubSub
-	done                chan bool
-	cancel              chan struct{}
-	stopOnce            sync.Once
-	doneOnce            sync.Once
-	startedMu           sync.Mutex
-	started             bool
+	Name                    string
+	bufferSize              int
+	bufferSec               int
+	delayBufferDuration     time.Duration
+	maxDetectionFps         int
+	detectionOverlayTimeout time.Duration
+	ConfigPaths             []string
+	reader                  *videosource.VideoReader
+	record                  *Record
+	continuous              *Continuous
+	notifier                *notify.Notify
+	notifyRxConf            *notify.RxConfig
+	staleTimeout            int
+	StaleRetry              int
+	StaleMaxRetry           int
+	IsStale                 bool
+	frameStatsCombo         videosource.FrameStatsCombo
+	detectionStats          *videosource.VideoStats
+	inFlightMu              sync.Mutex
+	inFlightDet             []inFlightDetection
+	motion                  *motion.Motion
+	tensor                  *tensor.Tensor
+	face                    *face.Face
+	alert                   *Alert
+	pubsub                  pubsubmutex.PubSub
+	done                    chan bool
+	cancel                  chan struct{}
+	stopOnce                sync.Once
+	doneOnce                sync.Once
+	startedMu               sync.Mutex
+	started                 bool
 }
 
 // Map is a map of names to Monitor
@@ -66,29 +229,32 @@ type Map map[string]*Monitor
 // NewMonitor creates a new Monitor
 func NewMonitor(name string, reader *videosource.VideoReader) *Monitor {
 	m := &Monitor{
-		Name:                name,
-		bufferSize:          0,
-		bufferSec:           0,
-		delayBufferDuration: 0,
-		reader:              reader,
-		record:              nil,
-		continuous:          nil,
-		notifier:            nil,
-		notifyRxConf:        nil,
-		staleTimeout:        20,
-		StaleRetry:          10,
-		StaleMaxRetry:       10,
-		IsStale:             false,
-		frameStatsCombo:     videosource.FrameStatsCombo{},
-		motion:              motion.NewMotion(name),
-		tensor:              tensor.NewTensor(name),
-		face:                face.NewFace(name),
-		pubsub:              *pubsubmutex.NewPubSub(),
-		alert:               nil,
-		done:                make(chan bool),
-		cancel:              make(chan struct{}),
+		Name:                    name,
+		bufferSize:              0,
+		bufferSec:               0,
+		delayBufferDuration:     0,
+		maxDetectionFps:         0,
+		detectionOverlayTimeout: time.Second,
+		reader:                  reader,
+		record:                  nil,
+		continuous:              nil,
+		notifier:                nil,
+		notifyRxConf:            nil,
+		staleTimeout:            20,
+		StaleRetry:              10,
+		StaleMaxRetry:           10,
+		IsStale:                 false,
+		frameStatsCombo:         videosource.FrameStatsCombo{},
+		detectionStats:          videosource.NewVideoStats(),
+		motion:                  motion.NewMotion(name),
+		tensor:                  tensor.NewTensor(name),
+		face:                    face.NewFace(name),
+		pubsub:                  *pubsubmutex.NewPubSub(),
+		alert:                   nil,
+		done:                    make(chan bool),
+		cancel:                  make(chan struct{}),
 	}
-	pubsubmutex.RegisterTopic[*videosource.ProcessedImage](&m.pubsub, topicMonitorImages)
+	pubsubmutex.RegisterTopic[*videosource.ProcessedImage](&m.pubsub, topicMonitorImages, pubsubmutex.TopicConfig{AllowDropping: true})
 	pubsubmutex.RegisterTopic[videosource.AudioChunk](&m.pubsub, topicMonitorAudio, pubsubmutex.TopicConfig{AllowDropping: true})
 	pubsubmutex.RegisterTopic[any](&m.pubsub, topicGetMonitorFrameStats)
 	pubsubmutex.RegisterTopic[*videosource.FrameStatsCombo](&m.pubsub, topicCurrentMonitorFrameStats)
@@ -111,6 +277,84 @@ func (m *Monitor) SetDelayBufferDuration(milliSecond int) {
 		m.delayBufferDuration = 0
 	} else {
 		m.delayBufferDuration = time.Duration(milliSecond) * time.Millisecond
+	}
+}
+
+// SetMaxDetectionFps rate-limits how often decoded frames enter the async detection pipeline (0 = unlimited).
+func (m *Monitor) SetMaxDetectionFps(fps int) {
+	if fps < 0 {
+		fps = 0
+	}
+	m.maxDetectionFps = fps
+}
+
+// SetDetectionOverlayTimeoutMs configures the maximum time live view waits for a frame's own detection result before publishing it unmarked.
+func (m *Monitor) SetDetectionOverlayTimeoutMs(ms int) {
+	if ms <= 0 {
+		m.detectionOverlayTimeout = time.Second
+	} else {
+		m.detectionOverlayTimeout = time.Duration(ms) * time.Millisecond
+	}
+}
+
+// GetDetectionStats returns the current async detection lane FPS and drop counters.
+func (m *Monitor) GetDetectionStats() *videosource.FrameStats {
+	if m == nil || m.detectionStats == nil {
+		return nil
+	}
+	return m.detectionStats.GetFrameStats()
+}
+
+func (m *Monitor) enqueueInFlightDetection(mat *sharedmat.SharedMat, det *pendingDetection) {
+	if det == nil {
+		return
+	}
+	m.inFlightMu.Lock()
+	m.inFlightDet = append(m.inFlightDet, inFlightDetection{mat: mat, det: det})
+	m.inFlightMu.Unlock()
+}
+
+func (m *Monitor) completeInFlightDetection(cur *videosource.ProcessedImage) {
+	if cur == nil {
+		return
+	}
+	var matched *pendingDetection
+	var skipped []*pendingDetection
+	mat := cur.Original.SharedMat
+
+	m.inFlightMu.Lock()
+	for i, entry := range m.inFlightDet {
+		if entry.mat == mat {
+			if i > 0 {
+				skipped = make([]*pendingDetection, i)
+				for j := 0; j < i; j++ {
+					skipped[j] = m.inFlightDet[j].det
+				}
+			}
+			matched = entry.det
+			rem := len(m.inFlightDet) - (i + 1)
+			copy(m.inFlightDet, m.inFlightDet[i+1:])
+			m.inFlightDet = m.inFlightDet[:rem]
+			break
+		}
+	}
+	m.inFlightMu.Unlock()
+
+	for _, s := range skipped {
+		s.complete(nil)
+	}
+	if matched != nil {
+		matched.complete(cur)
+	}
+}
+
+func (m *Monitor) clearInFlightDetections() {
+	m.inFlightMu.Lock()
+	pending := m.inFlightDet
+	m.inFlightDet = nil
+	m.inFlightMu.Unlock()
+	for _, entry := range pending {
+		entry.det.complete(nil)
 	}
 }
 
@@ -161,20 +405,74 @@ func (m *Monitor) Start() {
 	m.started = true
 	m.startedMu.Unlock()
 	go func() {
-		motionInput := make(chan videosource.Image, m.bufferSize)
-		motionOutput := m.motion.Run(motionInput)
+		m.detectionStats.Start()
+		defer m.detectionStats.Close()
 
-		tensorInput := make(chan videosource.ProcessedImage, m.bufferSize)
-		tensorOutput := m.tensor.Run(tensorInput)
-
-		faceInput := make(chan videosource.ProcessedImage, m.bufferSize)
-		faceOutput := m.face.Run(faceInput)
+		// Start sinks before launching producers so all lanes (fast path, detection, packets) can safely send immediately.
+		if m.continuous != nil {
+			m.continuous.Start()
+		}
+		if m.record != nil {
+			m.record.Start()
+		}
+		if m.alert != nil {
+			m.alert.Start()
+		}
 
 		wg := &sync.WaitGroup{}
-		wg.Add(4)
 
-		faceOutputPtrChan := make(chan *videosource.ProcessedImage, m.bufferSize)
+		// Optional decoupled detection lane (non-blocking drop-oldest handoff so detection never stalls recording/live view).
+		detectionEnabled := m.motion != nil && !m.motion.Skip
+		var detSlot *detectionSlot
+		detFeederDone := make(chan struct{})
+		if detectionEnabled {
+			detSlot = newDetectionSlot()
+			motionInput := make(chan videosource.Image, 1)
+			motionOutput := m.motion.Run(motionInput)
 
+			tensorInput := make(chan videosource.ProcessedImage, 1)
+			tensorOutput := m.tensor.Run(tensorInput)
+
+			faceInput := make(chan videosource.ProcessedImage, 1)
+			faceOutput := m.face.Run(faceInput)
+
+			// Ensure detSlot unblocks promptly if Stop() is called while reader is blocked
+			go func() {
+				select {
+				case <-m.cancel:
+					detSlot.Cancel()
+				case <-detFeederDone:
+				}
+			}()
+
+			wg.Add(4)
+			go func() {
+				defer wg.Done()
+				defer close(detFeederDone)
+				defer close(motionInput)
+				for {
+					img, det, ok := detSlot.Take()
+					if !ok {
+						return
+					}
+					m.enqueueInFlightDetection(img.SharedMat, det)
+					select {
+					case <-m.cancel:
+						det.complete(nil)
+						img.Cleanup()
+						return
+					case motionInput <- *img:
+					}
+				}
+			}()
+			go motionToTensor(m.cancel, motionOutput, tensorInput, wg)
+			go tensorToFace(m.cancel, tensorOutput, faceInput, wg)
+			go m.processDetectionResults(faceOutput, wg)
+		} else {
+			close(detFeederDone)
+		}
+
+		// Audio stream forwarding
 		audioSub := m.reader.SubscribeAudio(256)
 		audioRawChan := make(chan delayedAudioChunk, 256)
 		go func() {
@@ -208,25 +506,95 @@ func (m *Monitor) Start() {
 			}
 		}()
 
-		go convertToProcessImagePtrChan(m.cancel, faceOutput, faceOutputPtrChan, wg)
-		go motionToTensor(m.cancel, motionOutput, tensorInput, wg)
-		go tensorToFace(m.cancel, tensorOutput, faceInput, wg)
-		var delayBuffer *delaybuffer.Buffer[*videosource.ProcessedImage]
+		// Compressed video packet fast path (when passthrough is enabled on Record or Continuous)
+		needPackets := (m.record != nil && m.record.PassthroughEnabled()) ||
+			(m.continuous != nil && m.continuous.PassthroughEnabled())
+		if needPackets && m.reader != nil {
+			pktSub := m.reader.SubscribeVideoPackets(512)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if pktSub == nil {
+					return
+				}
+				defer pktSub.Unsubscribe()
+				paramsSynced := false
+				audioSynced := false
+				syncStreamMeta := func() {
+					if !paramsSynced {
+						params := m.reader.VideoStreamParams()
+						if params.IsValid() {
+							paramsSynced = true
+							if m.record != nil {
+								m.record.SetVideoStreamParams(params)
+							}
+							if m.continuous != nil {
+								m.continuous.SetVideoStreamParams(params)
+							}
+						}
+					}
+					if !audioSynced && m.reader.HasAudio() {
+						af := m.reader.AudioFormat()
+						if af.IsValid() {
+							audioSynced = true
+							if m.record != nil {
+								m.record.SetAudioFormat(af)
+							}
+							if m.continuous != nil {
+								m.continuous.SetAudioFormat(af)
+							}
+						}
+					}
+				}
+				for {
+					select {
+					case <-m.cancel:
+						return
+					case msg, ok := <-pktSub.Ch:
+						if !ok {
+							return
+						}
+						syncStreamMeta()
+						if m.record != nil {
+							m.record.SendVideoPacket(msg.Data)
+						}
+						if m.continuous != nil {
+							m.continuous.SendVideoPacket(msg.Data)
+						}
+					}
+				}
+			}()
+		}
+
+		// Fast path: decoded frames go straight to delayBuffer/processResults (recording + live view)
+		fastBufSize := m.bufferSize
+		if fastBufSize < 16 {
+			fastBufSize = 16
+		}
+		fastChan := make(chan fastFrame, fastBufSize)
+		liveViewChan := make(chan fastFrame, 16)
+
+		wg.Add(2)
+		go m.publishLiveView(liveViewChan, wg)
+		var delayBuffer *delaybuffer.Buffer[fastFrame]
 		var audioDelayBuffer *delaybuffer.Buffer[delayedAudioChunk]
 		if m.delayBufferDuration > 0 {
 			tickMs := 5
 			if m.reader.MaxOutputFps > 0 {
 				tickMs = (1000 / m.reader.MaxOutputFps) / 2
+				if tickMs <= 0 {
+					tickMs = 1
+				}
 			}
-			delayBuffer = delaybuffer.NewBuffer(faceOutputPtrChan, m.delayBufferDuration, time.Duration(tickMs)*time.Millisecond)
+			delayBuffer = delaybuffer.NewBuffer(fastChan, m.delayBufferDuration, time.Duration(tickMs)*time.Millisecond)
 			audioDelayBuffer = delaybuffer.NewBuffer(audioRawChan, m.delayBufferDuration, 20*time.Millisecond)
-			go m.processResults(delayBuffer.Out, audioDelayBuffer.Out, wg)
+			go m.processResults(delayBuffer.Out, audioDelayBuffer.Out, liveViewChan, wg)
 		} else {
-			go m.processResults(faceOutputPtrChan, audioRawChan, wg)
+			go m.processResults(fastChan, audioRawChan, liveViewChan, wg)
 		}
 
 		readerOutput := m.reader.Start()
-		readerToMotion(m.cancel, readerOutput, motionInput)
+		m.fanOutReader(readerOutput, fastChan, detSlot)
 
 		readerDone := make(chan struct{})
 		go func() {
@@ -248,9 +616,9 @@ func (m *Monitor) Start() {
 			drainDone := make(chan struct{})
 			go func() {
 				defer close(drainDone)
-				for cur := range delayBuffer.Out {
-					if cur != nil {
-						cur.Cleanup()
+				for frame := range delayBuffer.Out {
+					if frame.img != nil {
+						frame.img.Cleanup()
 					}
 				}
 			}()
@@ -267,6 +635,24 @@ func (m *Monitor) Start() {
 			audioDelayBuffer.Close()
 			<-drainDone
 		}
+		if m.alert != nil {
+			m.alert.Close()
+		}
+		if m.record != nil {
+			m.record.Close()
+		}
+		if m.continuous != nil {
+			m.continuous.Close()
+		}
+		if m.alert != nil {
+			m.alert.Wait()
+		}
+		if m.record != nil {
+			m.record.Wait()
+		}
+		if m.continuous != nil {
+			m.continuous.Wait()
+		}
 		m.IsStale = true
 		log.Infoln("Done monitor", m.Name)
 		m.pubsub.Close()
@@ -276,11 +662,25 @@ func (m *Monitor) Start() {
 	}()
 }
 
-func readerToMotion(cancel <-chan struct{}, inChan <-chan videosource.Image, outChan chan videosource.Image) {
-	defer close(outChan)
+func (m *Monitor) fanOutReader(inChan <-chan videosource.Image, fastOut chan fastFrame, detSlot *detectionSlot) {
+	defer close(fastOut)
+	if detSlot != nil {
+		defer detSlot.Close()
+	}
+	var minDetInterval time.Duration
+	var detTol time.Duration
+	if m.maxDetectionFps > 0 {
+		minDetInterval = time.Second / time.Duration(m.maxDetectionFps)
+		detTol = minDetInterval / 4
+		if detTol > 5*time.Millisecond {
+			detTol = 5 * time.Millisecond
+		}
+	}
+	var nextDetTime time.Time
+
 	for {
 		select {
-		case <-cancel:
+		case <-m.cancel:
 			go func() {
 				for img := range inChan {
 					img.Cleanup()
@@ -291,16 +691,41 @@ func readerToMotion(cancel <-chan struct{}, inChan <-chan videosource.Image, out
 			if !ok {
 				return
 			}
+			var det *pendingDetection
+			if detSlot != nil {
+				due := minDetInterval <= 0
+				if !due {
+					now := time.Now()
+					if nextDetTime.IsZero() {
+						due = true
+						nextDetTime = now.Add(minDetInterval)
+					} else if !now.Add(detTol).Before(nextDetTime) {
+						due = true
+						nextDetTime = nextDetTime.Add(minDetInterval)
+						if !nextDetTime.After(now) {
+							nextDetTime = now.Add(minDetInterval)
+						}
+					}
+				}
+				if due {
+					det = newPendingDetection()
+					if detSlot.Offer(img.Ref(), det) {
+						m.detectionStats.AddDropped()
+					}
+				}
+			}
+			proc := videosource.NewProcessedImage(img)
 			select {
-			case <-cancel:
-				img.Cleanup()
+			case <-m.cancel:
+				det.complete(nil)
+				proc.Cleanup()
 				go func() {
 					for img := range inChan {
 						img.Cleanup()
 					}
 				}()
 				return
-			case outChan <- img:
+			case fastOut <- fastFrame{img: proc, det: det}:
 			}
 		}
 	}
@@ -360,43 +785,87 @@ func tensorToFace(cancel <-chan struct{}, inChan <-chan videosource.ProcessedIma
 	}
 }
 
-func convertToProcessImagePtrChan(cancel <-chan struct{}, inChan <-chan videosource.ProcessedImage, outChan chan *videosource.ProcessedImage, wg *sync.WaitGroup) {
+func (m *Monitor) processDetectionResults(inChan <-chan videosource.ProcessedImage, wg *sync.WaitGroup) {
 	defer wg.Done()
-	defer close(outChan)
+	defer m.clearInFlightDetections()
 	for {
 		select {
-		case <-cancel:
+		case <-m.cancel:
 			for img := range inChan {
 				img.Cleanup()
 			}
 			return
-		case img, ok := <-inChan:
+		case cur, ok := <-inChan:
 			if !ok {
 				return
 			}
-			select {
-			case <-cancel:
-				img.Cleanup()
-				for img := range inChan {
-					img.Cleanup()
+			m.detectionStats.AddAccepted()
+			m.completeInFlightDetection(&cur)
+			if m.alert != nil {
+				m.alert.Push(cur.Ref())
+			}
+			if m.record != nil && m.record.RecordConf != nil && m.record.RecordConf.RecordObjects && cur.HasObject() {
+				m.record.Trigger()
+			}
+			cur.Cleanup()
+		}
+	}
+}
+
+func (m *Monitor) publishLiveView(liveChan <-chan fastFrame, wg *sync.WaitGroup) {
+	defer wg.Done()
+	timeout := m.detectionOverlayTimeout
+	if timeout <= 0 {
+		timeout = time.Second
+	}
+	for {
+		select {
+		case <-m.cancel:
+			for lf := range liveChan {
+				if lf.img != nil {
+					lf.img.Cleanup()
 				}
+			}
+			return
+		case lf, ok := <-liveChan:
+			if !ok {
 				return
-			case outChan <- &img:
+			}
+			if lf.img == nil {
+				continue
+			}
+			if lf.det != nil {
+				select {
+				case <-lf.det.done:
+					lf.det.applyTo(lf.img)
+				default:
+					timer := time.NewTimer(timeout)
+					select {
+					case <-lf.det.done:
+						lf.det.applyTo(lf.img)
+					case <-timer.C:
+					case <-m.cancel:
+						timer.Stop()
+						lf.img.Cleanup()
+						for rem := range liveChan {
+							if rem.img != nil {
+								rem.img.Cleanup()
+							}
+						}
+						return
+					}
+					timer.Stop()
+				}
+			}
+			if err := pubsubmutex.Publish(&m.pubsub, pubsubmutex.Message[*videosource.ProcessedImage]{Topic: topicMonitorImages, Data: lf.img}); err != nil {
+				lf.img.Cleanup()
 			}
 		}
 	}
 }
 
-func (m *Monitor) processResults(inChan <-chan *videosource.ProcessedImage, audioChan <-chan delayedAudioChunk, wg *sync.WaitGroup) {
-	if m.continuous != nil {
-		m.continuous.Start()
-	}
-	if m.record != nil {
-		m.record.Start()
-	}
-	if m.alert != nil {
-		m.alert.Start()
-	}
+func (m *Monitor) processResults(inChan <-chan fastFrame, audioChan <-chan delayedAudioChunk, liveViewChan chan fastFrame, wg *sync.WaitGroup) {
+	defer close(liveViewChan)
 	getMonFrameStatsSub, _ := pubsubmutex.Subscribe[any](&m.pubsub, topicGetMonitorFrameStats, m.pubsub.GetUniqueSubscriberID(), 10)
 	sourceStatsSub := m.reader.GetSourceStatsSub()
 	outputStatsSub := m.reader.GetOutputStatsSub()
@@ -406,6 +875,7 @@ func (m *Monitor) processResults(inChan <-chan *videosource.ProcessedImage, audi
 	staleTicker := time.NewTicker(time.Second)
 	staleSec := 0
 	lastTotal := 0
+	processedFrames := 0
 	audioFormatSynced := false
 	syncAudioFormat := func(fmt videosource.AudioFormat) {
 		if audioFormatSynced || !fmt.IsValid() {
@@ -510,13 +980,13 @@ ProcessLoop:
 					}
 				}
 			}
-		case cur, ok := <-inChan:
+		case frame, ok := <-inChan:
 			if !ok {
-				if cur != nil {
-					cur.Cleanup()
+				if frame.img != nil {
+					frame.img.Cleanup()
 				}
 				inChan = nil
-				if m.reader != nil && (m.reader.GetSourceType() == videosource.IPCamSourceType || m.frameStatsCombo.In.AcceptedTotal == 0) {
+				if m.reader != nil && (m.reader.GetSourceType() == videosource.IPCamSourceType || (m.frameStatsCombo.In.AcceptedTotal == 0 && processedFrames == 0)) {
 					if staleSec >= m.staleTimeout {
 						m.IsStale = true
 					}
@@ -524,14 +994,13 @@ ProcessLoop:
 				}
 				break ProcessLoop
 			}
+			cur := frame.img
 			if cur == nil {
 				continue
 			}
+			processedFrames++
 			if !audioFormatSynced && m.reader != nil && m.reader.HasAudio() {
 				syncAudioFormat(m.reader.AudioFormat())
-			}
-			if m.alert != nil {
-				m.alert.Push(cur.Ref())
 			}
 			if m.record != nil {
 				m.record.Send(cur.Ref())
@@ -539,7 +1008,23 @@ ProcessLoop:
 			if m.continuous != nil {
 				m.continuous.Send(cur.Ref())
 			}
-			pubsubmutex.Publish(&m.pubsub, pubsubmutex.Message[*videosource.ProcessedImage]{Topic: topicMonitorImages, Data: cur.Ref()})
+			liveFrame := fastFrame{img: cur.Ref(), det: frame.det}
+			select {
+			case liveViewChan <- liveFrame:
+			default:
+				select {
+				case dropped := <-liveViewChan:
+					if dropped.img != nil {
+						dropped.img.Cleanup()
+					}
+				default:
+				}
+				select {
+				case liveViewChan <- liveFrame:
+				default:
+					liveFrame.img.Cleanup()
+				}
+			}
 			if cur.Original.HasPTS() {
 				vPTS := cur.Original.PTS()
 				if hasVideoPTS && vPTS+2*time.Second < lastVideoPTS {
@@ -553,9 +1038,9 @@ ProcessLoop:
 			cur.Cleanup()
 		case <-m.cancel:
 			if inChan != nil {
-				for cur := range inChan {
-					if cur != nil {
-						cur.Cleanup()
+				for frame := range inChan {
+					if frame.img != nil {
+						frame.img.Cleanup()
 					}
 				}
 			}
@@ -586,24 +1071,6 @@ ProcessLoop:
 	getMonFrameStatsSub.Unsubscribe()
 	sourceStatsSub.Unsubscribe()
 	outputStatsSub.Unsubscribe()
-	if m.alert != nil {
-		m.alert.Close()
-	}
-	if m.record != nil {
-		m.record.Close()
-	}
-	if m.continuous != nil {
-		m.continuous.Close()
-	}
-	if m.alert != nil {
-		m.alert.Wait()
-	}
-	if m.record != nil {
-		m.record.Wait()
-	}
-	if m.continuous != nil {
-		m.continuous.Wait()
-	}
 	wg.Done()
 }
 
@@ -622,6 +1089,12 @@ func (m *Monitor) Stop() {
 		}
 		if m.face != nil {
 			m.face.Close()
+		}
+		if m.record != nil {
+			m.record.CancelPortableTranscodes()
+		}
+		if m.continuous != nil {
+			m.continuous.CancelPortableTranscodes()
 		}
 		m.startedMu.Lock()
 		started := m.started

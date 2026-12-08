@@ -29,7 +29,7 @@ Scout connects to your IP cameras, watches for people, cars, and other objects, 
 ## Features
 
 - **Fewer false alarms.** Motion, then object, then face detection. Objects only count when they're moving, so spider webs, shadows, and parked cars don't trigger alerts.
-- **Recording.** Clips when objects are detected (including a few seconds from before), plus optional 24/7 recording. Old files are deleted automatically by age or disk use.
+- **Recording.** Clips when objects are detected (including a few seconds from before), plus optional 24/7 recording—with optional zero-reencode passthrough and hardware encoding for high-FPS streams. Old files are deleted automatically by age or disk use.
 - **Audio.** Optional opt-in audio capture from camera streams for live view and synchronized AAC audio in MP4 recordings.
 - **Alerts.** The best snapshots by email or text message, with rate limits.
 - **No database.** Settings are YAML files and recordings are plain video files. Edit a camera's file and Scout reloads it.

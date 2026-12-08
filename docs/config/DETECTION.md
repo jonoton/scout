@@ -28,6 +28,9 @@ Frame ─▶ Motion ─(motion found)─▶ Object ─(object found)─▶ Face
 
 Object and face detection use an NVIDIA GPU automatically when Scout is built with CUDA and one is available.
 
+{: .note }
+Detection runs asynchronously on its own non-blocking lane (dropping stale frames if inference falls behind) so it never slows down continuous recording or event recording. For live view, frames queued for detection wait up to `detectionOverlayTimeoutMs` so bounding boxes are always drawn on their exact matching frame (set `detectionOverlayTimeoutMs: 0` to disable waiting and keep live view completely unthrottled). Use `maxDetectionFps` in your [camera config]({{ site.baseurl }}{% link config/MONITOR.md %}#how-the-fps-settings-work-together) to cap detection frame rate independently of `maxOutputFps`.
+
 ## Motion detection
 
 Set with the `motion` field of a [camera config]({{ site.baseurl }}{% link config/MONITOR.md %}), for example `motion: motion.yaml`.

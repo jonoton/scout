@@ -59,11 +59,12 @@ type Http struct {
 	twoFactorTimeoutSec    int
 	secTick                *time.Ticker
 	done                   chan bool
-	getMonitorNamesFn      func(timeoutMs int) []string
-	getMonitorFrameStatsFn func(monitorName string, timeoutMs int) *videosource.FrameStatsCombo
-	getMonitorHasAudioFn   func(monitorName string, timeoutMs int) bool
-	subscribeLiveFn        func(monitorName string, width int, jpegQuality int) *pubsubmutex.Subscriber[*videosource.ProcessedImage]
-	subscribeLiveAudioFn   func(monitorName string) *pubsubmutex.Subscriber[videosource.AudioChunk]
+	getMonitorNamesFn          func(timeoutMs int) []string
+	getMonitorFrameStatsFn     func(monitorName string, timeoutMs int) *videosource.FrameStatsCombo
+	getMonitorHasAudioFn       func(monitorName string, timeoutMs int) bool
+	getMonitorDetectionStatsFn func(monitorName string, timeoutMs int) *videosource.FrameStats
+	subscribeLiveFn            func(monitorName string, width int, jpegQuality int) *pubsubmutex.Subscriber[*videosource.ProcessedImage]
+	subscribeLiveAudioFn       func(monitorName string) *pubsubmutex.Subscriber[videosource.AudioChunk]
 }
 
 func newFiberApp() *fiber.App {
@@ -100,6 +101,16 @@ func (h *Http) getMonitorHasAudio(monitorName string, timeoutMs int) bool {
 		return false
 	}
 	return h.manage.GetMonitorHasAudio(monitorName, timeoutMs)
+}
+
+func (h *Http) getMonitorDetectionStats(monitorName string, timeoutMs int) *videosource.FrameStats {
+	if h.getMonitorDetectionStatsFn != nil {
+		return h.getMonitorDetectionStatsFn(monitorName, timeoutMs)
+	}
+	if h.manage == nil {
+		return nil
+	}
+	return h.manage.GetMonitorDetectionStats(monitorName, timeoutMs)
 }
 
 func (h *Http) subscribeLiveMonitor(monitorName string, width int, jpegQuality int) *pubsubmutex.Subscriber[*videosource.ProcessedImage] {
@@ -501,6 +512,10 @@ func (h *Http) infoNameHandler(c *fiber.Ctx) error {
 	data.ReaderInFps = frameStatsCombo.In.AcceptedPerSecond
 	data.ReaderOutFps = frameStatsCombo.Out.AcceptedPerSecond
 	data.HasAudio = h.getMonitorHasAudio(monitorName, 1000)
+	if detStats := h.getMonitorDetectionStats(monitorName, 1000); detStats != nil {
+		data.DetectionFps = detStats.AcceptedPerSecond
+		data.DetectionDrops = detStats.DroppedPerSecond
+	}
 	return c.JSON(data)
 }
 

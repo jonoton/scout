@@ -6,6 +6,11 @@ definitions:
     type: object
   http.monInfoResp:
     properties:
+      DetectionDrops:
+        description: dropped detection frames per second
+        type: integer
+      DetectionFps:
+        type: integer
       HasAudio:
         type: boolean
       Name:

@@ -53,7 +53,7 @@ monitors:
 ```yaml
 url: "rtsp://user:pass@192.168.1.20:554/stream1"
 maxSourceFps: 8   # frames/sec read
-maxOutputFps: 2   # frames/sec analyzed
+maxOutputFps: 2   # frames/sec recorded and analyzed
 record: record.yaml
 alert: alert.yaml
 ```

@@ -17,7 +17,7 @@ Scout has two parts: the **server**, which runs on a machine on your network and
 | **[Docker]({{ site.baseurl }}{% link server/DOCKER.md %})** (recommended) | Most people. OpenCV and the detection models are included, so it's the quickest way to get running. |
 | **[From source]({{ site.baseurl }}{% link DEVELOPMENT.md %})** | Developers, or platforms without Docker. You build OpenCV yourself. |
 
-The server needs a machine that stays on, on the same network as your cameras. Object detection is the heaviest part. Lowering `maxOutputFps` and detection's `scaleWidth` reduces CPU use, and an NVIDIA GPU can take over detection (see [Recipes]({{ site.baseurl }}{% link RECIPES.md %}#nvidia-gpu-acceleration)).
+The server needs a machine that stays on, on the same network as your cameras. Object detection is the heaviest part. Lowering `maxDetectionFps` (or `maxOutputFps`) and detection's `scaleWidth` reduces CPU use, enabling `passthrough: true` avoids re-encoding recordings, and an NVIDIA GPU can take over detection (see [Recipes]({{ site.baseurl }}{% link RECIPES.md %}#nvidia-gpu-acceleration)).
 
 ## Web client
 

@@ -90,6 +90,16 @@ Turn on WebSocket support in the proxy. See [Remote access]({{ site.baseurl }}{%
 3. In the web client, cameras start muted by default. Click the speaker button on a camera card to unmute (the button only appears when the camera is streaming audio).
 4. For recordings, use a container that supports AAC audio (such as the default `mp4`).
 
+## High CPU usage or dropped frames at high FPS
+
+Recording at 15–60 FPS across multiple cameras can saturate CPU if every frame is decoded, analyzed, and software-encoded twice (`_Full` + `_Portable`). To reduce load without sacrificing recorded frame rate:
+
+1. **Enable stream-copy recording:** Set `passthrough: true` (and `portableOnly: true` for lowest disk use) in [`record.yaml` / `continuous.yaml`]({{ site.baseurl }}{% link config/RECORDING_ALERTS.md %}) to remux H.264/HEVC packets directly from the camera with near-zero video encode CPU and minimal pre-record RAM.
+2. **Cap detection independently:** Set `maxDetectionFps` (for example `2` to `5`) in the [camera config]({{ site.baseurl }}{% link config/MONITOR.md %}#how-the-fps-settings-work-together) so detection does not run on every frame while recordings and live view stay at `maxOutputFps`.
+3. **Throttle BGR frame conversion (passthrough only):** When all recorders on a camera use `passthrough: true`, set `maxDecodeFps` (for example `4` to `10`) **and set `maxOutputFps` to the same value** (keeping `maxSourceFps >= maxDecodeFps`, `bufferSeconds: 0`–`1`, and `delayBufferMilliSeconds: 0`) to skip unnecessary YUV→BGR conversion, avoid duplicating frames in live view, and minimize RAM. Do not enable `maxDecodeFps` if any recorder on that camera has `passthrough: false`, because non-passthrough recorders encode from decoded BGR frames.
+4. **Offload or defer encoding (when not using passthrough):** Set `asyncPortable: true` (when `portableOnly: false`) to generate `_Portable` clips after `_Full` closes instead of running two live encoders at once, and/or set `hardwareEncode: true` to probe NVENC, VideoToolbox, or QuickSync.
+5. **Check live stats:** Query `GET /info/<camera>` to inspect `ReaderInFps`, `ReaderOutFps`, `DetectionFps`, and `DetectionDrops` (dropped detection frames per second). Some `DetectionDrops` are normal when detection is intentionally slower than `maxOutputFps`.
+
 ## Still stuck?
 
 [Open an issue on GitHub](https://github.com/jonoton/scout/issues).

@@ -714,3 +714,59 @@ func TestLiveMonitorAudioLinkForwarding(t *testing.T) {
 		}
 	}
 }
+
+func TestInfoNameDetectionStats(t *testing.T) {
+	h := newTestHttpServer(&Config{})
+	defer func() {
+		close(h.done)
+		h.secTick.Stop()
+	}()
+
+	h.getMonitorFrameStatsFn = func(monitorName string, timeoutMs int) *videosource.FrameStatsCombo {
+		return &videosource.FrameStatsCombo{
+			In:  videosource.FrameStats{AcceptedPerSecond: 30},
+			Out: videosource.FrameStats{AcceptedPerSecond: 30},
+		}
+	}
+	h.getMonitorHasAudioFn = func(monitorName string, timeoutMs int) bool {
+		return true
+	}
+	h.getMonitorDetectionStatsFn = func(monitorName string, timeoutMs int) *videosource.FrameStats {
+		return &videosource.FrameStats{
+			AcceptedPerSecond: 5,
+			DroppedPerSecond:  2,
+		}
+	}
+
+	req, _ := http.NewRequest("GET", "http://localhost/info/cam1", nil)
+	resp, err := h.fiber.Test(req)
+	if err != nil {
+		t.Fatalf("GET /info/cam1 failed: %v", err)
+	}
+	if resp.StatusCode != fiber.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	var got monInfoResp
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("json unmarshal failed: %v\n%s", err, string(body))
+	}
+	if got.ReaderInFps != 30 || got.ReaderOutFps != 30 || !got.HasAudio || got.DetectionFps != 5 || got.DetectionDrops != 2 {
+		t.Fatalf("unexpected /info/cam1 payload: %+v", got)
+	}
+
+	// Verify omitempty when detection stats are nil/zero (distinct path to bypass response cache)
+	h.getMonitorDetectionStatsFn = func(monitorName string, timeoutMs int) *videosource.FrameStats {
+		return nil
+	}
+	req2, _ := http.NewRequest("GET", "http://localhost/info/cam2", nil)
+	resp2, err := h.fiber.Test(req2)
+	if err != nil {
+		t.Fatalf("second GET /info/cam1 failed: %v", err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	if strings.Contains(string(body2), "DetectionFps") || strings.Contains(string(body2), "DetectionDrops") {
+		t.Fatalf("expected DetectionFps/DetectionDrops omitted when zero/nil, got %s", string(body2))
+	}
+}
+
